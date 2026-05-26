@@ -32,6 +32,9 @@ public:
         case errc::closed: {
             return "client closed";
         }
+        case errc::bad_arguments: {
+            return "bad arguments";
+        }
         case errc::no_node: {
             return "node does not exist";
         }

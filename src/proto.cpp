@@ -92,6 +92,7 @@ errc map_zk_err(std::int32_t code) noexcept {
     case -5: return errc::marshalling_error;
     case -6: return errc::unimplemented;
     case -7: return errc::operation_timeout;
+    case -8: return errc::bad_arguments;
     case -101: return errc::no_node;
     case -103: return errc::bad_version;
     case -108: return errc::no_children_for_ephemerals;
@@ -111,6 +112,7 @@ std::int32_t to_zk_err(errc e) noexcept {
     case errc::marshalling_error: return -5;
     case errc::unimplemented: return -6;
     case errc::operation_timeout: return -7;
+    case errc::bad_arguments: return -8;
     case errc::no_node: return -101;
     case errc::bad_version: return -103;
     case errc::no_children_for_ephemerals: return -108;

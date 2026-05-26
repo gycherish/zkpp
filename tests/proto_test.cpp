@@ -446,6 +446,7 @@ TEST_CASE("proto decode_watcher_event maps session_expired state", "[proto]") {
 TEST_CASE("proto map_zk_err covers known codes and falls back", "[proto]") {
     REQUIRE(zkpp::proto::map_zk_err(0) == zkpp::errc::ok);
     REQUIRE(zkpp::proto::map_zk_err(-4) == zkpp::errc::connection_loss);
+    REQUIRE(zkpp::proto::map_zk_err(-8) == zkpp::errc::bad_arguments);
     REQUIRE(zkpp::proto::map_zk_err(-101) == zkpp::errc::no_node);
     REQUIRE(zkpp::proto::map_zk_err(-103) == zkpp::errc::bad_version);
     REQUIRE(zkpp::proto::map_zk_err(-110) == zkpp::errc::node_exists);
@@ -457,7 +458,7 @@ TEST_CASE("proto map_zk_err covers known codes and falls back", "[proto]") {
 }
 
 TEST_CASE("proto to_zk_err round-trips with map_zk_err for protocol errors", "[proto]") {
-    const std::array<zkpp::errc, 8> codes{
+    const std::array<zkpp::errc, 9> codes{
         zkpp::errc::ok,
         zkpp::errc::no_node,
         zkpp::errc::node_exists,
@@ -466,6 +467,7 @@ TEST_CASE("proto to_zk_err round-trips with map_zk_err for protocol errors", "[p
         zkpp::errc::session_expired,
         zkpp::errc::auth_failed,
         zkpp::errc::connection_loss,
+        zkpp::errc::bad_arguments,
     };
     for (auto c : codes) {
         REQUIRE(zkpp::proto::map_zk_err(zkpp::proto::to_zk_err(c)) == c);

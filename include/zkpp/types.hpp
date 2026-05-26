@@ -59,7 +59,7 @@ struct session_info {
 };
 
 struct client_config {
-    std::vector<std::string> servers;
+    std::string servers{};
     std::chrono::milliseconds session_timeout{30'000};
     std::chrono::milliseconds conn_timeout{5'000};
     bool read_only{false};

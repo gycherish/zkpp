@@ -1,0 +1,167 @@
+#include "conn.hpp"
+
+#include <array>
+#include <charconv>
+#include <chrono>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
+#include <asio/buffer.hpp>
+#include <asio/connect.hpp>
+#include <asio/read.hpp>
+#include <asio/write.hpp>
+#include <asio/ip/tcp.hpp>
+#include <exec/asio/use_sender.hpp>
+#include <exec/task.hpp>
+#include "zkpp/error.hpp"
+#include "zkpp/types.hpp"
+#include "jute.hpp"
+#include "proto.hpp"
+
+namespace zkpp {
+
+namespace {
+
+std::string_view trim(std::string_view s) noexcept {
+    auto is_space = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    while (!s.empty() && is_space(s.front())) {
+        s.remove_prefix(1);
+    }
+    while (!s.empty() && is_space(s.back())) {
+        s.remove_suffix(1);
+    }
+    return s;
+}
+
+server_endpoint parse_one(std::string_view spec) {
+    auto colon = spec.rfind(':');
+    if (colon == std::string_view::npos || colon == 0 || colon == spec.size() - 1) {
+        throw std::system_error{make_error_code(errc::bad_arguments), std::string{spec}};
+    }
+    auto host = spec.substr(0, colon);
+    auto port_text = spec.substr(colon + 1);
+    std::uint16_t port = 0;
+    auto [ptr, ec] = std::from_chars(port_text.data(), port_text.data() + port_text.size(), port);
+    if (ec != std::errc{} || ptr != port_text.data() + port_text.size()) {
+        throw std::system_error{make_error_code(errc::bad_arguments), std::string{spec}};
+    }
+    return server_endpoint{std::string{host}, port};
+}
+
+} // namespace
+
+std::vector<server_endpoint> parse_servers(std::string_view csv) {
+    std::vector<server_endpoint> out;
+    std::size_t cursor = 0;
+    while (cursor <= csv.size()) {
+        auto comma = csv.find(',', cursor);
+        auto end = comma == std::string_view::npos ? csv.size() : comma;
+        auto entry = trim(csv.substr(cursor, end - cursor));
+        if (!entry.empty()) {
+            out.push_back(parse_one(entry));
+        }
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        cursor = comma + 1;
+    }
+    if (out.empty()) {
+        throw std::system_error{make_error_code(errc::bad_arguments), "no server endpoints"};
+    }
+    return out;
+}
+
+conn::conn(asio::io_context& ctx) : m_ctx{ctx}, m_sock{ctx} {}
+
+exec::task<void> conn::connect_any(std::span<const server_endpoint> servers) {
+    if (servers.empty()) {
+        throw std::system_error{make_error_code(errc::bad_arguments), "empty server list"};
+    }
+    asio::ip::tcp::resolver resolver{m_ctx};
+    std::error_code last_error{};
+    for (const auto& srv : servers) {
+        if (m_sock.is_open()) {
+            std::error_code ignored;
+            m_sock.close(ignored);
+        }
+        try {
+            auto endpoints = co_await resolver.async_resolve(
+                srv.host, std::to_string(srv.port), exec::asio::use_sender);
+            co_await asio::async_connect(m_sock, endpoints, exec::asio::use_sender);
+            co_return;
+        }
+        catch (const std::system_error& e) {
+            last_error = e.code();
+        }
+    }
+    throw std::system_error{make_error_code(errc::connection_loss),
+        last_error ? last_error.message() : "no servers configured"};
+}
+
+exec::task<session_info> conn::handshake(
+    const session_info& session_in,
+    std::chrono::milliseconds proposed_session_timeout) {
+    auto proposed = session_in.session_id == 0
+        ? proposed_session_timeout
+        : session_in.session_timeout;
+
+    proto::connect_req req{
+        .protocol_version = 0,
+        .last_zxid_seen = 0,
+        .timeout_ms = static_cast<std::int32_t>(proposed.count()),
+        .session_id = session_in.session_id,
+        .password = session_in.password,
+        .read_only = false,
+    };
+
+    std::vector<std::uint8_t> buf;
+    proto::encode(buf, req);
+    co_await write_frame(buf);
+
+    buf.clear();
+    co_await read_frame(buf);
+
+    std::span<const std::uint8_t> cursor{buf};
+    auto resp = proto::decode_connect_resp(cursor);
+    if (resp.timeout_ms == 0) {
+        throw std::system_error{make_error_code(errc::session_expired)};
+    }
+
+    co_return session_info{
+        .session_id = resp.session_id,
+        .password = resp.password,
+        .session_timeout = std::chrono::milliseconds{resp.timeout_ms},
+    };
+}
+
+exec::task<void> conn::read_frame(std::vector<std::uint8_t>& buf) {
+    std::array<std::uint8_t, 4> hdr{};
+    co_await asio::async_read(m_sock, asio::buffer(hdr), exec::asio::use_sender);
+
+    std::span<const std::uint8_t> cursor{hdr};
+    auto len = jute::decode_int32(cursor);
+    if (len < 0) {
+        throw std::system_error{make_error_code(errc::marshalling_error)};
+    }
+    buf.resize(static_cast<std::size_t>(len));
+    if (len > 0) {
+        co_await asio::async_read(m_sock, asio::buffer(buf), exec::asio::use_sender);
+    }
+}
+
+exec::task<void> conn::write_frame(std::span<const std::uint8_t> payload) {
+    m_write_hdr.clear();
+    jute::encode_int32(m_write_hdr, static_cast<std::int32_t>(payload.size()));
+
+    std::array<asio::const_buffer, 2> bufs{
+        asio::buffer(m_write_hdr),
+        asio::buffer(payload.data(), payload.size()),
+    };
+    co_await asio::async_write(m_sock, bufs, exec::asio::use_sender);
+}
+
+} // namespace zkpp

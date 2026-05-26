@@ -5,16 +5,10 @@
 
 namespace zkpp {
 
-/**
- * @brief Error codes raised by zkpp APIs.
- *
- * Thrown as std::system_error carrying a std::error_code built from
- * zkpp_category(). Callers match specific errors via e.code() == errc::xxx.
- */
 enum class errc {
     ok = 0,
 
-    // session / connection
+    // session/connection
     session_expired,
     connection_loss,
     auth_failed,
@@ -22,6 +16,7 @@ enum class errc {
     closed,
 
     // protocol
+    bad_arguments,
     no_node,
     node_exists,
     not_empty,
@@ -36,10 +31,8 @@ enum class errc {
     runtime_inconsistency,
 };
 
-/// Returns the singleton std::error_category for zkpp::errc.
 const std::error_category& zkpp_category() noexcept;
 
-/// Creates a std::error_code from a zkpp::errc value.
 std::error_code make_error_code(errc e) noexcept;
 
 } // namespace zkpp
