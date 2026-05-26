@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <set>
 #include <string_view>
 #include <exec/task.hpp>
@@ -12,7 +13,7 @@ namespace zkpp {
 class client {
 public:
     explicit client(asio::io_context& ctx, const client_config& cfg);
-    ~client() = default;
+    ~client();
 
     client(const client&) = delete;
     client& operator=(const client&) = delete;
@@ -29,6 +30,10 @@ public:
     exec::task<void> set(std::string_view path, std::span<const std::byte> data, version_t version = any_version);
     exec::task<void> close();
     exec::task<event> next_event();
+
+private:
+    class impl;
+    std::unique_ptr<impl> m_impl;
 };
 
 } // namespace zkpp
