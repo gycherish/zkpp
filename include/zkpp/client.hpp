@@ -10,6 +10,17 @@
 
 namespace zkpp {
 
+/**
+ * @brief ZooKeeper client over a single multiplexed TCP connection.
+ *
+ * @note Threading: the asio::io_context passed in must be driven by at most
+ *       one thread at a time (i.e. only one caller of ctx.run() / run_one() /
+ *       poll() at any instant). Internal state is not synchronised, so running
+ *       the io_context concurrently from multiple threads will race. When
+ *       multi-threaded execution is desired, drive the context from a single
+ *       worker thread and dispatch calls onto it via asio::post or
+ *       asio::dispatch.
+ */
 class client {
 public:
     explicit client(asio::io_context& ctx, const client_config& cfg);
