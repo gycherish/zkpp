@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <coroutine>
 #include <cstdint>
 #include <exception>
@@ -8,6 +9,7 @@
 #include <unordered_map>
 #include <variant>
 #include <vector>
+#include <asio/steady_timer.hpp>
 #include <exec/task.hpp>
 #include "zkpp/types.hpp"
 #include "conn.hpp"
@@ -37,11 +39,12 @@ public:
         proto::opcode op,
         std::span<const std::uint8_t> body);
 
-    // Reader main loop: continuously read frames and dispatch by xid. Returns
-    // when the connection fails or the reader has been signalled to shut down.
+    // Reader loop + periodic ping heartbeat (every session_timeout / 3). Both
+    // run as siblings until the connection fails or one of them tears down.
     // On exit, every still-pending submit is woken with the failure reason
-    // (or connection_loss if none was recorded).
-    exec::task<void> run();
+    // (or connection_loss if none was recorded) and the underlying socket is
+    // closed so any outstanding asio op aborts promptly.
+    exec::task<void> run(std::chrono::milliseconds session_timeout);
 
 private:
     struct pending {
@@ -59,11 +62,15 @@ private:
 
     bool m_shutdown{false};
     std::exception_ptr m_shutdown_error;
+    asio::steady_timer* m_heartbeat_timer{nullptr};
 
     auto acquire_write();
     void release_write() noexcept;
 
     auto await_pending(pending& slot, xid_t xid);
+
+    exec::task<void> reader_loop();
+    exec::task<void> heartbeat_loop(std::chrono::milliseconds period);
 
     void dispatch(std::vector<std::uint8_t>& frame);
     void deliver(xid_t xid, std::variant<std::vector<std::uint8_t>, std::exception_ptr> v);

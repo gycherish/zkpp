@@ -1,5 +1,6 @@
 #include "muxer.hpp"
 
+#include <chrono>
 #include <coroutine>
 #include <cstdint>
 #include <exception>
@@ -8,7 +9,10 @@
 #include <utility>
 #include <variant>
 #include <vector>
+#include <asio/steady_timer.hpp>
+#include <exec/asio/use_sender.hpp>
 #include <exec/task.hpp>
+#include <stdexec/execution.hpp>
 #include "zkpp/error.hpp"
 #include "conn.hpp"
 #include "proto.hpp"
@@ -181,9 +185,18 @@ void muxer::shutdown_with(std::exception_ptr ex) {
             h.resume();
         }
     }
+
+    // Wake the heartbeat timer if it is currently waiting.
+    if (m_heartbeat_timer) {
+        m_heartbeat_timer->cancel();
+    }
+    // Force any pending socket op (reader's read, writer's write) to abort so
+    // both loops unwind without waiting on the network.
+    std::error_code ignored;
+    m_conn.socket().close(ignored);
 }
 
-exec::task<void> muxer::run() {
+exec::task<void> muxer::reader_loop() {
     std::vector<std::uint8_t> frame_buf;
     while (!m_shutdown) {
         try {
@@ -195,6 +208,52 @@ exec::task<void> muxer::run() {
         }
         dispatch(frame_buf);
     }
+}
+
+exec::task<void> muxer::heartbeat_loop(std::chrono::milliseconds period) {
+    asio::steady_timer timer{m_conn.socket().get_executor()};
+    m_heartbeat_timer = &timer;
+
+    std::vector<std::uint8_t> ping_frame;
+    proto::encode(ping_frame, proto::request_header{
+        .xid = proto::xid_ping,
+        .op = proto::opcode::ping,
+    });
+
+    while (!m_shutdown) {
+        timer.expires_after(period);
+        // If timer is cancelled, the sender completes with set_stopped and
+        // the coroutine exits cleanly here without throwing.
+        co_await timer.async_wait(exec::asio::use_sender);
+        if (m_shutdown) {
+            break;
+        }
+
+        co_await acquire_write();
+        std::exception_ptr write_error;
+        try {
+            co_await m_conn.write_frame(ping_frame);
+        }
+        catch (...) {
+            write_error = std::current_exception();
+        }
+        release_write();
+
+        if (write_error) {
+            shutdown_with(as_connection_loss(write_error));
+            break;
+        }
+    }
+
+    m_heartbeat_timer = nullptr;
+}
+
+exec::task<void> muxer::run(std::chrono::milliseconds session_timeout) {
+    auto period = session_timeout / 3;
+    if (period <= std::chrono::milliseconds{0}) {
+        period = std::chrono::seconds{1};
+    }
+    co_await stdexec::when_all(reader_loop(), heartbeat_loop(period));
 }
 
 } // namespace zkpp

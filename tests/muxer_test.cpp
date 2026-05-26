@@ -49,7 +49,7 @@ TEST_CASE("muxer round-trips an exists request for /", "[muxer][integration]") {
         c.socket().close(ignored);
     };
 
-    stdexec::sync_wait(stdexec::when_all(mux.run(), driver()));
+    stdexec::sync_wait(stdexec::when_all(mux.run(std::chrono::milliseconds{30000}), driver()));
 
     REQUIRE(ok);
 }
@@ -91,7 +91,7 @@ TEST_CASE("muxer surfaces no_node for get on a missing path", "[muxer][integrati
         c.socket().close(ignored);
     };
 
-    stdexec::sync_wait(stdexec::when_all(mux.run(), driver()));
+    stdexec::sync_wait(stdexec::when_all(mux.run(std::chrono::milliseconds{30000}), driver()));
 
     REQUIRE(got_no_node);
 }
@@ -135,4 +135,61 @@ TEST_CASE("muxer submit on closed socket throws connection_loss", "[muxer][integ
     stdexec::sync_wait(driver());
 
     REQUIRE(got_connection_loss);
+}
+
+TEST_CASE("muxer heartbeat keeps the session alive past its timeout", "[muxer][integration][slow]") {
+    auto env = zkpp::testing::getenv_string("ZKPP_TEST_SERVERS");
+    if (!env) {
+        SKIP("ZKPP_TEST_SERVERS not set; integration test skipped");
+    }
+    auto servers = zkpp::parse_servers(*env);
+
+    asio::io_context ctx;
+    zkpp::conn c{ctx};
+    zkpp::testing::io_thread io{ctx};
+
+    zkpp::session_info session{};
+
+    auto setup = [&]() -> exec::task<void> {
+        co_await c.connect_any(servers);
+        // Propose the ZK minimum so we don't have to wait long for the test.
+        session = co_await c.handshake({}, std::chrono::milliseconds{4000});
+    };
+    stdexec::sync_wait(setup());
+
+    REQUIRE(session.session_id != 0);
+
+    zkpp::muxer mux{c};
+    bool first_ok = false;
+    bool second_ok = false;
+
+    auto driver = [&]() -> exec::task<void> {
+        std::vector<std::uint8_t> body;
+        zkpp::proto::encode(body, zkpp::proto::exists_req{.path = "/", .watch = false});
+
+        auto r1 = co_await mux.submit(zkpp::proto::opcode::exists, body);
+        std::span<const std::uint8_t> cur1{r1};
+        (void) zkpp::proto::decode_exists_resp(cur1);
+        first_ok = true;
+
+        // Idle for noticeably longer than the negotiated session timeout. If
+        // heartbeat were broken the server would have closed the session by
+        // now and the second submit would fail with connection_loss.
+        asio::steady_timer t{ctx};
+        t.expires_after(session.session_timeout * 2);
+        co_await t.async_wait(exec::asio::use_sender);
+
+        auto r2 = co_await mux.submit(zkpp::proto::opcode::exists, body);
+        std::span<const std::uint8_t> cur2{r2};
+        (void) zkpp::proto::decode_exists_resp(cur2);
+        second_ok = true;
+
+        std::error_code ignored;
+        c.socket().close(ignored);
+    };
+
+    stdexec::sync_wait(stdexec::when_all(mux.run(session.session_timeout), driver()));
+
+    REQUIRE(first_ok);
+    REQUIRE(second_ok);
 }
