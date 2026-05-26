@@ -12,7 +12,7 @@ option("with-iouring")
 option_end()
 
 add_repositories("repo https://gitee.com/gycherish/xrepo.git")
-add_requires("spdlog", "stdexec")
+add_requires("catch2", "spdlog", "stdexec")
 local has_iouring = true
 if not get_config("with-iouring") then
     has_iouring = false

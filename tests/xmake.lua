@@ -1,0 +1,7 @@
+target("zkpp-tests")
+    set_kind("binary")
+    add_files("*.cpp")
+    add_includedirs("$(projectdir)/src")
+    add_deps("zkpp")
+    add_packages("catch2", "asio", "stdexec", "spdlog")
+    add_tests("default")
