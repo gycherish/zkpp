@@ -14,17 +14,24 @@
 #include "zkpp/types.hpp"
 #include "conn.hpp"
 #include "proto.hpp"
+#include "watch.hpp"
 
 namespace zkpp {
 
 // Multiplexes many concurrent ZK requests over a single conn. Each submit()
-// allocates an xid, sends the framed request (serialized with other writes
+// allocates an xid, sends the framed request (serialised with other writes
 // through an internal cooperative lock), and suspends until the read loop
 // matches an incoming reply by xid. Write order on the wire is not stable
 // across concurrent submits; only response-to-request matching is.
+//
+// run() owns the long-running reader + heartbeat loops and the reconnect
+// loop: TCP-level disconnects within the session window are recovered
+// transparently via conn::reconnect_within plus a set_watches replay, while
+// session expiry surfaces a terminal event{state: expired} through the
+// event_queue.
 class muxer {
 public:
-    explicit muxer(conn& c);
+    muxer(conn& c, registry& reg, event_queue& events);
 
     muxer(const muxer&) = delete;
     muxer& operator=(const muxer&) = delete;
@@ -34,17 +41,26 @@ public:
     // Sends a request (request_header + body) and awaits the matching reply
     // body (without the reply_header). A non-zero err in the reply_header
     // translates to a std::system_error via proto::map_zk_err. A connection
-    // failure surfaces as errc::connection_loss.
+    // failure surfaces as errc::connection_loss; a session-level failure as
+    // errc::session_expired.
     exec::task<std::vector<std::uint8_t>> submit(
         proto::opcode op,
         std::span<const std::uint8_t> body);
 
-    // Reader loop + periodic ping heartbeat (every session_timeout / 3). Both
-    // run as siblings until the connection fails or one of them tears down.
-    // On exit, every still-pending submit is woken with the failure reason
-    // (or connection_loss if none was recorded) and the underlying socket is
-    // closed so any outstanding asio op aborts promptly.
-    exec::task<void> run(std::chrono::milliseconds session_timeout);
+    // Outer run loop. Drives reader + heartbeat for one session attempt; on
+    // a transient connection loss attempts conn::reconnect_within plus a
+    // set_watches replay, then resumes. Exits cleanly when close() is called,
+    // when the session is no longer recoverable, or when the user releases
+    // the muxer.
+    exec::task<void> run(
+        std::vector<server_endpoint> servers,
+        session_info initial_session);
+
+    // Signals run() to stop. Wakes any pending submit with connection_loss,
+    // pushes a terminal closed event into the event queue, cancels the
+    // heartbeat timer, and closes the socket so both reader and heartbeat
+    // unwind promptly.
+    void close();
 
 private:
     struct pending {
@@ -53,6 +69,9 @@ private:
     };
 
     conn& m_conn;
+    registry& m_registry;
+    event_queue& m_event_queue;
+
     xid_t m_next_xid{0};
     std::unordered_map<xid_t, pending*> m_pending;
 
@@ -61,7 +80,6 @@ private:
     std::queue<std::coroutine_handle<>> m_write_waiters;
 
     bool m_shutdown{false};
-    std::exception_ptr m_shutdown_error;
     asio::steady_timer* m_heartbeat_timer{nullptr};
 
     auto acquire_write();
@@ -71,10 +89,12 @@ private:
 
     exec::task<void> reader_loop();
     exec::task<void> heartbeat_loop(std::chrono::milliseconds period);
+    exec::task<void> send_set_watches();
 
     void dispatch(std::vector<std::uint8_t>& frame);
     void deliver(xid_t xid, std::variant<std::vector<std::uint8_t>, std::exception_ptr> v);
-    void shutdown_with(std::exception_ptr ex);
+
+    void wake_all_pending(std::exception_ptr ex);
 };
 
 } // namespace zkpp

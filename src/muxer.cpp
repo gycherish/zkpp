@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <exception>
 #include <span>
+#include <string>
 #include <system_error>
 #include <utility>
 #include <variant>
@@ -16,6 +17,7 @@
 #include "zkpp/error.hpp"
 #include "conn.hpp"
 #include "proto.hpp"
+#include "watch.hpp"
 
 namespace zkpp {
 
@@ -31,9 +33,22 @@ std::exception_ptr as_connection_loss(std::exception_ptr e) {
     }
 }
 
+bool is_session_expired(std::exception_ptr e) {
+    try {
+        std::rethrow_exception(e);
+    }
+    catch (const std::system_error& ex) {
+        return ex.code() == errc::session_expired;
+    }
+    catch (const std::exception&) {
+        return false;
+    }
+}
+
 } // namespace
 
-muxer::muxer(conn& c) : m_conn{c} {}
+muxer::muxer(conn& c, registry& reg, event_queue& events)
+    : m_conn{c}, m_registry{reg}, m_event_queue{events} {}
 
 auto muxer::acquire_write() {
     struct awaiter {
@@ -91,10 +106,7 @@ exec::task<std::vector<std::uint8_t>> muxer::submit(
     std::span<const std::uint8_t> body)
 {
     if (m_shutdown) {
-        if (m_shutdown_error) {
-            std::rethrow_exception(m_shutdown_error);
-        }
-        throw std::system_error{make_error_code(errc::connection_loss)};
+        throw std::system_error{make_error_code(errc::closed)};
     }
 
     auto xid = ++m_next_xid;
@@ -117,9 +129,7 @@ exec::task<std::vector<std::uint8_t>> muxer::submit(
 
     if (write_error) {
         m_pending.erase(xid);
-        auto cl = as_connection_loss(write_error);
-        shutdown_with(cl);
-        std::rethrow_exception(cl);
+        std::rethrow_exception(as_connection_loss(write_error));
     }
 
     co_return co_await await_pending(slot, xid);
@@ -129,11 +139,19 @@ void muxer::dispatch(std::vector<std::uint8_t>& frame) {
     std::span<const std::uint8_t> cursor{frame};
     auto header = proto::decode_reply_header(cursor);
 
-    if (header.xid == proto::xid_ping) {
+    if (header.xid == proto::xid_ping
+        || header.xid == proto::xid_set_watches
+        || header.xid == proto::xid_auth)
+    {
+        // Out-of-band reply with no pending caller. Body is ignored.
         return;
     }
     if (header.xid == proto::xid_notification) {
-        // Watch dispatch is a phase 6 concern.
+        // Server-pushed watch event: clear the registry entry (ZK fires each
+        // path's watches once) and route to the event queue for next_event().
+        auto e = proto::decode_watcher_event(cursor);
+        m_registry.clear(e.path);
+        m_event_queue.push(std::move(e));
         return;
     }
 
@@ -166,46 +184,21 @@ void muxer::deliver(
     }
 }
 
-void muxer::shutdown_with(std::exception_ptr ex) {
-    if (m_shutdown) {
-        return;
-    }
-    m_shutdown = true;
-    m_shutdown_error = std::move(ex);
-
-    auto err = m_shutdown_error
-        ? m_shutdown_error
-        : std::make_exception_ptr(std::system_error{make_error_code(errc::connection_loss)});
-
+void muxer::wake_all_pending(std::exception_ptr ex) {
     auto snapshot = std::move(m_pending);
     m_pending.clear();
     for (auto& [xid, slot] : snapshot) {
-        slot->result = err;
+        slot->result = ex;
         if (auto h = std::exchange(slot->awaiter, std::coroutine_handle<>{})) {
             h.resume();
         }
     }
-
-    // Wake the heartbeat timer if it is currently waiting.
-    if (m_heartbeat_timer) {
-        m_heartbeat_timer->cancel();
-    }
-    // Force any pending socket op (reader's read, writer's write) to abort so
-    // both loops unwind without waiting on the network.
-    std::error_code ignored;
-    m_conn.socket().close(ignored);
 }
 
 exec::task<void> muxer::reader_loop() {
     std::vector<std::uint8_t> frame_buf;
     while (!m_shutdown) {
-        try {
-            co_await m_conn.read_frame(frame_buf);
-        }
-        catch (...) {
-            shutdown_with(as_connection_loss(std::current_exception()));
-            co_return;
-        }
+        co_await m_conn.read_frame(frame_buf);
         dispatch(frame_buf);
     }
 }
@@ -222,8 +215,6 @@ exec::task<void> muxer::heartbeat_loop(std::chrono::milliseconds period) {
 
     while (!m_shutdown) {
         timer.expires_after(period);
-        // If timer is cancelled, the sender completes with set_stopped and
-        // the coroutine exits cleanly here without throwing.
         co_await timer.async_wait(exec::asio::use_sender);
         if (m_shutdown) {
             break;
@@ -238,22 +229,140 @@ exec::task<void> muxer::heartbeat_loop(std::chrono::milliseconds period) {
             write_error = std::current_exception();
         }
         release_write();
-
         if (write_error) {
-            shutdown_with(as_connection_loss(write_error));
-            break;
+            m_heartbeat_timer = nullptr;
+            std::rethrow_exception(write_error);
         }
     }
 
     m_heartbeat_timer = nullptr;
 }
 
-exec::task<void> muxer::run(std::chrono::milliseconds session_timeout) {
-    auto period = session_timeout / 3;
-    if (period <= std::chrono::milliseconds{0}) {
-        period = std::chrono::seconds{1};
+exec::task<void> muxer::send_set_watches() {
+    auto snap = m_registry.take_snapshot();
+    if (snap.data.empty() && snap.exists.empty() && snap.children.empty()) {
+        co_return;
     }
-    co_await stdexec::when_all(reader_loop(), heartbeat_loop(period));
+
+    std::vector<std::uint8_t> body;
+    proto::encode(body, proto::set_watches_req{
+        .relative_zxid = 0,
+        .data_watches = snap.data,
+        .exist_watches = snap.exists,
+        .child_watches = snap.children,
+    });
+
+    std::vector<std::uint8_t> frame;
+    proto::encode(frame, proto::request_header{
+        .xid = proto::xid_set_watches,
+        .op = proto::opcode::set_watches,
+    });
+    frame.insert(frame.end(), body.begin(), body.end());
+
+    co_await acquire_write();
+    std::exception_ptr write_error;
+    try {
+        co_await m_conn.write_frame(frame);
+    }
+    catch (...) {
+        write_error = std::current_exception();
+    }
+    release_write();
+    if (write_error) {
+        std::rethrow_exception(write_error);
+    }
+}
+
+exec::task<void> muxer::run(
+    std::vector<server_endpoint> servers,
+    session_info initial_session)
+{
+    auto session = initial_session;
+
+    while (!m_shutdown) {
+        auto session_deadline =
+            std::chrono::steady_clock::now() + session.session_timeout;
+        auto period = session.session_timeout / 3;
+        if (period <= std::chrono::milliseconds{0}) {
+            period = std::chrono::seconds{1};
+        }
+
+        std::exception_ptr session_failure;
+        try {
+            co_await stdexec::when_all(reader_loop(), heartbeat_loop(period));
+        }
+        catch (...) {
+            session_failure = std::current_exception();
+        }
+
+        // Whatever the cause, no pending request from the previous socket
+        // can be answered now -- the server has no memory of them on the
+        // new socket. Wake them all with connection_loss so callers can
+        // retry; watches will be restored via set_watches after reconnect.
+        wake_all_pending(std::make_exception_ptr(std::system_error{
+            make_error_code(errc::connection_loss)}));
+
+        if (m_shutdown) {
+            co_return;
+        }
+        if (!session_failure) {
+            // Both loops returned without error and without shutdown? Treat
+            // as a clean stop.
+            co_return;
+        }
+
+        // Try to reconnect within the session's remaining lifetime.
+        try {
+            session = co_await m_conn.reconnect_within(servers, session_deadline, session);
+        }
+        catch (...) {
+            if (is_session_expired(std::current_exception())) {
+                m_event_queue.push(event{
+                    .state = session_state::expired,
+                    .type = event_type::none,
+                    .path = {},
+                });
+                m_event_queue.close();
+                wake_all_pending(std::make_exception_ptr(std::system_error{
+                    make_error_code(errc::session_expired)}));
+                co_return;
+            }
+            throw;
+        }
+
+        try {
+            co_await send_set_watches();
+        }
+        catch (...) {
+            // set_watches write failed: treat as another connection loss
+            // and loop around to attempt another reconnect.
+            continue;
+        }
+
+        m_event_queue.push(event{
+            .state = session_state::connected,
+            .type = event_type::none,
+            .path = {},
+        });
+    }
+}
+
+void muxer::close() {
+    if (m_shutdown) {
+        return;
+    }
+    m_shutdown = true;
+
+    wake_all_pending(std::make_exception_ptr(std::system_error{
+        make_error_code(errc::connection_loss)}));
+
+    m_event_queue.close();
+
+    if (m_heartbeat_timer) {
+        m_heartbeat_timer->cancel();
+    }
+    std::error_code ignored;
+    m_conn.socket().close(ignored);
 }
 
 } // namespace zkpp

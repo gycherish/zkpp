@@ -14,6 +14,7 @@
 #include "conn.hpp"
 #include "muxer.hpp"
 #include "proto.hpp"
+#include "watch.hpp"
 #include "test_helpers.hpp"
 
 TEST_CASE("muxer round-trips an exists request for /", "[muxer][integration]") {
@@ -27,13 +28,17 @@ TEST_CASE("muxer round-trips an exists request for /", "[muxer][integration]") {
     zkpp::conn c{ctx};
     zkpp::testing::io_thread io{ctx};
 
+    zkpp::session_info session{};
+
     auto setup = [&]() -> exec::task<void> {
         co_await c.connect_any(servers);
-        (void) co_await c.handshake({}, std::chrono::milliseconds{30000});
+        session = co_await c.handshake({}, std::chrono::milliseconds{30000});
     };
     stdexec::sync_wait(setup());
 
-    zkpp::muxer mux{c};
+    zkpp::registry reg;
+    zkpp::event_queue events;
+    zkpp::muxer mux{c, reg, events};
     bool ok = false;
 
     auto driver = [&]() -> exec::task<void> {
@@ -45,11 +50,10 @@ TEST_CASE("muxer round-trips an exists request for /", "[muxer][integration]") {
         auto resp = zkpp::proto::decode_exists_resp(cursor);
         ok = (resp.stat.czxid >= 0);
 
-        std::error_code ignored;
-        c.socket().close(ignored);
+        mux.close();
     };
 
-    stdexec::sync_wait(stdexec::when_all(mux.run(std::chrono::milliseconds{30000}), driver()));
+    stdexec::sync_wait(stdexec::when_all(mux.run(servers, session), driver()));
 
     REQUIRE(ok);
 }
@@ -65,13 +69,17 @@ TEST_CASE("muxer surfaces no_node for get on a missing path", "[muxer][integrati
     zkpp::conn c{ctx};
     zkpp::testing::io_thread io{ctx};
 
+    zkpp::session_info session{};
+
     auto setup = [&]() -> exec::task<void> {
         co_await c.connect_any(servers);
-        (void) co_await c.handshake({}, std::chrono::milliseconds{30000});
+        session = co_await c.handshake({}, std::chrono::milliseconds{30000});
     };
     stdexec::sync_wait(setup());
 
-    zkpp::muxer mux{c};
+    zkpp::registry reg;
+    zkpp::event_queue events;
+    zkpp::muxer mux{c, reg, events};
     bool got_no_node = false;
 
     auto driver = [&]() -> exec::task<void> {
@@ -87,11 +95,10 @@ TEST_CASE("muxer surfaces no_node for get on a missing path", "[muxer][integrati
             got_no_node = (e.code() == zkpp::errc::no_node);
         }
 
-        std::error_code ignored;
-        c.socket().close(ignored);
+        mux.close();
     };
 
-    stdexec::sync_wait(stdexec::when_all(mux.run(std::chrono::milliseconds{30000}), driver()));
+    stdexec::sync_wait(stdexec::when_all(mux.run(servers, session), driver()));
 
     REQUIRE(got_no_node);
 }
@@ -118,7 +125,9 @@ TEST_CASE("muxer submit on closed socket throws connection_loss", "[muxer][integ
     std::error_code ignored;
     c.socket().close(ignored);
 
-    zkpp::muxer mux{c};
+    zkpp::registry reg;
+    zkpp::event_queue events;
+    zkpp::muxer mux{c, reg, events};
     bool got_connection_loss = false;
 
     auto driver = [&]() -> exec::task<void> {
@@ -152,14 +161,15 @@ TEST_CASE("muxer heartbeat keeps the session alive past its timeout", "[muxer][i
 
     auto setup = [&]() -> exec::task<void> {
         co_await c.connect_any(servers);
-        // Propose the ZK minimum so we don't have to wait long for the test.
         session = co_await c.handshake({}, std::chrono::milliseconds{4000});
     };
     stdexec::sync_wait(setup());
 
     REQUIRE(session.session_id != 0);
 
-    zkpp::muxer mux{c};
+    zkpp::registry reg;
+    zkpp::event_queue events;
+    zkpp::muxer mux{c, reg, events};
     bool first_ok = false;
     bool second_ok = false;
 
@@ -172,9 +182,6 @@ TEST_CASE("muxer heartbeat keeps the session alive past its timeout", "[muxer][i
         (void) zkpp::proto::decode_exists_resp(cur1);
         first_ok = true;
 
-        // Idle for noticeably longer than the negotiated session timeout. If
-        // heartbeat were broken the server would have closed the session by
-        // now and the second submit would fail with connection_loss.
         asio::steady_timer t{ctx};
         t.expires_after(session.session_timeout * 2);
         co_await t.async_wait(exec::asio::use_sender);
@@ -184,11 +191,10 @@ TEST_CASE("muxer heartbeat keeps the session alive past its timeout", "[muxer][i
         (void) zkpp::proto::decode_exists_resp(cur2);
         second_ok = true;
 
-        std::error_code ignored;
-        c.socket().close(ignored);
+        mux.close();
     };
 
-    stdexec::sync_wait(stdexec::when_all(mux.run(session.session_timeout), driver()));
+    stdexec::sync_wait(stdexec::when_all(mux.run(servers, session), driver()));
 
     REQUIRE(first_ok);
     REQUIRE(second_ok);

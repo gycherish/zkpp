@@ -45,6 +45,16 @@ public:
         const session_info& session_in,
         std::chrono::milliseconds proposed_session_timeout);
 
+    // Loops connect_any + handshake against `servers` until success or `deadline`
+    // passes, using exponential backoff between attempts. Throws
+    // std::system_error{errc::session_expired} on deadline or when the server
+    // refuses the session resume. Used by muxer to recover from transient TCP
+    // failures while the session is still within its lifetime.
+    exec::task<session_info> reconnect_within(
+        std::span<const server_endpoint> servers,
+        std::chrono::steady_clock::time_point deadline,
+        const session_info& session);
+
     // Length-prefixed frame IO. buf's capacity is preserved so callers can recycle it.
     exec::task<void> read_frame(std::vector<std::uint8_t>& buf);
     exec::task<void> write_frame(std::span<const std::uint8_t> payload);
@@ -55,6 +65,10 @@ private:
     asio::io_context& m_ctx;
     asio::ip::tcp::socket m_sock;
     std::vector<std::uint8_t> m_write_hdr;
+    // Round-robin cursor into the servers list. Bumps past whichever server
+    // we last successfully connected to, so the next attempt starts on a
+    // different node -- the failed one is likely still down.
+    std::size_t m_cursor{0};
 };
 
 } // namespace zkpp

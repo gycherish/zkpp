@@ -1,5 +1,6 @@
 #include "conn.hpp"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <chrono>
@@ -13,6 +14,7 @@
 #include <asio/buffer.hpp>
 #include <asio/connect.hpp>
 #include <asio/read.hpp>
+#include <asio/steady_timer.hpp>
 #include <asio/write.hpp>
 #include <asio/ip/tcp.hpp>
 #include <exec/asio/use_sender.hpp>
@@ -83,7 +85,10 @@ exec::task<void> conn::connect_any(std::span<const server_endpoint> servers) {
     }
     asio::ip::tcp::resolver resolver{m_ctx};
     std::error_code last_error{};
-    for (const auto& srv : servers) {
+    auto n = servers.size();
+    for (std::size_t i = 0; i < n; ++i) {
+        auto idx = (m_cursor + i) % n;
+        const auto& srv = servers[idx];
         if (m_sock.is_open()) {
             std::error_code ignored;
             m_sock.close(ignored);
@@ -92,6 +97,7 @@ exec::task<void> conn::connect_any(std::span<const server_endpoint> servers) {
             auto endpoints = co_await resolver.async_resolve(
                 srv.host, std::to_string(srv.port), exec::asio::use_sender);
             co_await asio::async_connect(m_sock, endpoints, exec::asio::use_sender);
+            m_cursor = (idx + 1) % n;
             co_return;
         }
         catch (const std::system_error& e) {
@@ -99,7 +105,7 @@ exec::task<void> conn::connect_any(std::span<const server_endpoint> servers) {
         }
     }
     throw std::system_error{make_error_code(errc::connection_loss),
-        last_error ? last_error.message() : "no servers configured"};
+        last_error ? last_error.message() : "tried all servers"};
 }
 
 exec::task<session_info> conn::handshake(
@@ -136,6 +142,44 @@ exec::task<session_info> conn::handshake(
         .password = resp.password,
         .session_timeout = std::chrono::milliseconds{resp.timeout_ms},
     };
+}
+
+exec::task<session_info> conn::reconnect_within(
+    std::span<const server_endpoint> servers,
+    std::chrono::steady_clock::time_point deadline,
+    const session_info& session)
+{
+    using clock = std::chrono::steady_clock;
+    asio::steady_timer backoff{m_ctx};
+    auto sleep = std::chrono::milliseconds{100};
+    auto max_sleep = std::chrono::milliseconds{1000};
+
+    while (clock::now() < deadline) {
+        try {
+            co_await connect_any(servers);
+            auto new_session = co_await handshake(session, session.session_timeout);
+            co_return new_session;
+        }
+        catch (const std::system_error& e) {
+            if (e.code() == errc::session_expired) {
+                throw;
+            }
+            // Otherwise it's a transient connection_loss / refusal; back off.
+        }
+
+        auto remaining = deadline - clock::now();
+        if (remaining <= std::chrono::milliseconds{0}) {
+            break;
+        }
+        auto wait = std::min(sleep, std::chrono::duration_cast<std::chrono::milliseconds>(remaining));
+        backoff.expires_after(wait);
+        co_await backoff.async_wait(exec::asio::use_sender);
+        sleep = std::min(sleep * 2, max_sleep);
+    }
+
+    throw std::system_error{
+        make_error_code(errc::session_expired),
+        "reconnect deadline exceeded"};
 }
 
 exec::task<void> conn::read_frame(std::vector<std::uint8_t>& buf) {
