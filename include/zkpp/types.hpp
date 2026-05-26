@@ -67,7 +67,7 @@ struct client_config {
 
 struct node_info {
     stat_info stat{};
-    std::vector<std::byte> data{};
+    std::vector<std::uint8_t> data{};
 };
 
 struct event {
