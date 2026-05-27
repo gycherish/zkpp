@@ -25,6 +25,8 @@ enum class opcode : std::int32_t {
     exists = 3,
     get_data = 4,
     set_data = 5,
+    get_acl = 6,
+    set_acl = 7,
     get_children = 8,
     ping = 11,
     auth = 100,
@@ -96,10 +98,10 @@ struct exists_resp {
     stat_info stat;
 };
 
-// ACL is hardcoded to OPEN_ACL_UNSAFE for now; revisit when public API exposes ACL.
 struct create_req {
     std::string_view path;
     std::span<const std::uint8_t> data;
+    std::span<const acl> acls;       // empty falls back to OPEN_ACL_UNSAFE
     create_mode mode;
 };
 
@@ -110,6 +112,25 @@ struct create_resp {
 struct remove_req {
     std::string_view path;
     version_t version;
+};
+
+struct get_acl_req {
+    std::string_view path;
+};
+
+struct get_acl_resp {
+    std::vector<acl> acls;
+    stat_info stat;
+};
+
+struct set_acl_req {
+    std::string_view path;
+    std::span<const acl> acls;
+    version_t version;
+};
+
+struct set_acl_resp {
+    stat_info stat;
 };
 
 struct get_children_req {
@@ -134,6 +155,8 @@ struct auth_req {
     std::span<const std::uint8_t> auth;
 };
 
+void encode(std::vector<std::uint8_t>& buf, const get_acl_req& m);
+void encode(std::vector<std::uint8_t>& buf, const set_acl_req& m);
 void encode(std::vector<std::uint8_t>& buf, const request_header& m);
 void encode(std::vector<std::uint8_t>& buf, const connect_req& m);
 void encode(std::vector<std::uint8_t>& buf, const get_data_req& m);
@@ -152,6 +175,8 @@ get_data_resp decode_get_data_resp(std::span<const std::uint8_t>& cursor);
 set_data_resp decode_set_data_resp(std::span<const std::uint8_t>& cursor);
 exists_resp decode_exists_resp(std::span<const std::uint8_t>& cursor);
 create_resp decode_create_resp(std::span<const std::uint8_t>& cursor);
+get_acl_resp decode_get_acl_resp(std::span<const std::uint8_t>& cursor);
+set_acl_resp decode_set_acl_resp(std::span<const std::uint8_t>& cursor);
 get_children_resp decode_get_children_resp(std::span<const std::uint8_t>& cursor);
 event decode_watcher_event(std::span<const std::uint8_t>& cursor);
 

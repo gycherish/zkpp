@@ -33,12 +33,19 @@ public:
 
     exec::task<session_info> connect();
     exec::task<session_info> connect(const session_info& info);
-    exec::task<std::string> create(std::string_view path, create_mode mode);
+    // create atomically applies the ACL list to the new node; an empty acls
+    // span falls back to OPEN_ACL_UNSAFE. Auto-created intermediates use the
+    // same acls, so a restrictive list missing CREATE for the current session
+    // will fail at the first missing parent. Use set_acl to change ACL
+    // post-hoc (which has a brief window with the previous ACL).
+    exec::task<std::string> create(std::string_view path, create_mode mode, std::span<const acl> acls = {});
     exec::task<void> remove(std::string_view path, version_t version = any_version);
     exec::task<node_info> get(std::string_view path, bool watch = false);
     exec::task<std::set<std::string>> children(std::string_view path, bool watch = false);
     exec::task<bool> exists(std::string_view path, bool watch = false);
     exec::task<void> set(std::string_view path, std::span<const std::uint8_t> data, version_t version = any_version);
+    exec::task<std::vector<acl>> get_acl(std::string_view path);
+    exec::task<void> set_acl(std::string_view path, std::span<const acl> acls, version_t version = any_version);
     exec::task<void> close();
     exec::task<event> next_event();
 

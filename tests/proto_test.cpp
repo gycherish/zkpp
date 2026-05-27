@@ -239,11 +239,12 @@ TEST_CASE("proto set_data_req encodes path + data + version", "[proto]") {
     REQUIRE(cursor.empty());
 }
 
-TEST_CASE("proto create_req encodes path + data + open_acl_unsafe + flags", "[proto]") {
+TEST_CASE("proto create_req falls back to open_acl_unsafe when acls is empty", "[proto]") {
     std::vector<std::uint8_t> data{0x01, 0x02};
     zkpp::proto::create_req m{
         .path = "/x",
         .data = data,
+        .acls = {},
         .mode = zkpp::create_mode::ephemeral,
     };
     std::vector<std::uint8_t> buf;
@@ -259,6 +260,91 @@ TEST_CASE("proto create_req encodes path + data + open_acl_unsafe + flags", "[pr
     REQUIRE(zkpp::jute::decode_string(cursor) == "anyone");
     // ZK wire value for EPHEMERAL is 1 (regardless of how the public enum is laid out).
     REQUIRE(zkpp::jute::decode_int32(cursor) == 1);
+    REQUIRE(cursor.empty());
+}
+
+TEST_CASE("proto create_req encodes the caller's acl list verbatim", "[proto]") {
+    std::array<zkpp::acl, 2> acls{
+        zkpp::acl{.perms = zkpp::acl_perm::read | zkpp::acl_perm::write,
+                  .scheme = "world", .id = "anyone"},
+        zkpp::acl{.perms = zkpp::acl_perm::all,
+                  .scheme = "digest", .id = "alice:abc="},
+    };
+    std::vector<std::uint8_t> data;
+    zkpp::proto::create_req m{
+        .path = "/x",
+        .data = data,
+        .acls = acls,
+        .mode = zkpp::create_mode::persistent,
+    };
+    std::vector<std::uint8_t> buf;
+    zkpp::proto::encode(buf, m);
+
+    std::span<const std::uint8_t> cursor{buf};
+    REQUIRE(zkpp::jute::decode_string(cursor) == "/x");
+    (void) zkpp::jute::decode_buffer(cursor);
+    REQUIRE(zkpp::jute::decode_int32(cursor) == 2);
+    REQUIRE(zkpp::jute::decode_int32(cursor) == static_cast<std::int32_t>(
+        zkpp::acl_perm::read | zkpp::acl_perm::write));
+    REQUIRE(zkpp::jute::decode_string(cursor) == "world");
+    REQUIRE(zkpp::jute::decode_string(cursor) == "anyone");
+    REQUIRE(zkpp::jute::decode_int32(cursor) == static_cast<std::int32_t>(zkpp::acl_perm::all));
+    REQUIRE(zkpp::jute::decode_string(cursor) == "digest");
+    REQUIRE(zkpp::jute::decode_string(cursor) == "alice:abc=");
+    REQUIRE(zkpp::jute::decode_int32(cursor) == 0);
+    REQUIRE(cursor.empty());
+}
+
+TEST_CASE("proto set_acl_req encodes path + acl list + version", "[proto]") {
+    std::array<zkpp::acl, 2> acls{
+        zkpp::acl{.perms = zkpp::acl_perm::read | zkpp::acl_perm::write,
+                  .scheme = "world", .id = "anyone"},
+        zkpp::acl{.perms = zkpp::acl_perm::all,
+                  .scheme = "digest", .id = "alice:abc="},
+    };
+    zkpp::proto::set_acl_req m{.path = "/x", .acls = acls, .version = 7};
+    std::vector<std::uint8_t> buf;
+    zkpp::proto::encode(buf, m);
+
+    std::span<const std::uint8_t> cursor{buf};
+    REQUIRE(zkpp::jute::decode_string(cursor) == "/x");
+    REQUIRE(zkpp::jute::decode_int32(cursor) == 2);
+    REQUIRE(zkpp::jute::decode_int32(cursor) == static_cast<std::int32_t>(
+        zkpp::acl_perm::read | zkpp::acl_perm::write));
+    REQUIRE(zkpp::jute::decode_string(cursor) == "world");
+    REQUIRE(zkpp::jute::decode_string(cursor) == "anyone");
+    REQUIRE(zkpp::jute::decode_int32(cursor) == static_cast<std::int32_t>(zkpp::acl_perm::all));
+    REQUIRE(zkpp::jute::decode_string(cursor) == "digest");
+    REQUIRE(zkpp::jute::decode_string(cursor) == "alice:abc=");
+    REQUIRE(zkpp::jute::decode_int32(cursor) == 7);
+    REQUIRE(cursor.empty());
+}
+
+TEST_CASE("proto get_acl_resp round-trip recovers entries and stat", "[proto]") {
+    // Hand-build the wire form: 2 ACL entries followed by an all-zero stat.
+    std::vector<std::uint8_t> buf;
+    zkpp::jute::encode_int32(buf, 2);
+    zkpp::jute::encode_int32(buf, static_cast<std::int32_t>(zkpp::acl_perm::read));
+    zkpp::jute::encode_string(buf, "world");
+    zkpp::jute::encode_string(buf, "anyone");
+    zkpp::jute::encode_int32(buf, static_cast<std::int32_t>(zkpp::acl_perm::all));
+    zkpp::jute::encode_string(buf, "ip");
+    zkpp::jute::encode_string(buf, "127.0.0.1");
+    for (int i = 0; i < 4; ++i) zkpp::jute::encode_int64(buf, 0);
+    for (int i = 0; i < 3; ++i) zkpp::jute::encode_int32(buf, 0);
+    zkpp::jute::encode_int64(buf, 0);
+    for (int i = 0; i < 2; ++i) zkpp::jute::encode_int32(buf, 0);
+    zkpp::jute::encode_int64(buf, 0);
+
+    std::span<const std::uint8_t> cursor{buf};
+    auto r = zkpp::proto::decode_get_acl_resp(cursor);
+    REQUIRE(r.acls.size() == 2);
+    REQUIRE(r.acls[0].perms == zkpp::acl_perm::read);
+    REQUIRE(r.acls[0].scheme == "world");
+    REQUIRE(r.acls[0].id == "anyone");
+    REQUIRE(r.acls[1].perms == zkpp::acl_perm::all);
+    REQUIRE(r.acls[1].scheme == "ip");
+    REQUIRE(r.acls[1].id == "127.0.0.1");
     REQUIRE(cursor.empty());
 }
 

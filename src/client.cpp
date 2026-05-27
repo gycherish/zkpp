@@ -52,7 +52,7 @@ public:
     // an existing leaf is idempotent (the existing node's data is left
     // untouched -- use set for updates, which is why this overload no longer
     // takes data).
-    exec::task<std::string> create(std::string_view path, create_mode mode) {
+    exec::task<std::string> create(std::string_view path, create_mode mode, std::span<const acl> acls) {
         std::string result;
         std::size_t pos = 1;
         while (true) {
@@ -64,6 +64,7 @@ public:
             proto::encode(body, proto::create_req{
                 .path = seg,
                 .data = {},
+                .acls = acls,
                 .mode = last ? mode : create_mode::persistent,
             });
 
@@ -165,6 +166,25 @@ public:
         co_await m_mux.submit(proto::opcode::set_data, body);
     }
 
+    exec::task<std::vector<acl>> get_acl(std::string_view path) {
+        std::vector<std::uint8_t> body;
+        proto::encode(body, proto::get_acl_req{.path = path});
+        auto resp_bytes = co_await m_mux.submit(proto::opcode::get_acl, body);
+        std::span<const std::uint8_t> cursor{resp_bytes};
+        auto resp = proto::decode_get_acl_resp(cursor);
+        co_return std::move(resp.acls);
+    }
+
+    exec::task<void> set_acl(std::string_view path, std::span<const acl> acls, version_t version) {
+        std::vector<std::uint8_t> body;
+        proto::encode(body, proto::set_acl_req{
+            .path = path,
+            .acls = acls,
+            .version = version,
+        });
+        co_await m_mux.submit(proto::opcode::set_acl, body);
+    }
+
     exec::task<void> close() {
         m_mux.close();
         co_await m_scope.on_empty();
@@ -213,8 +233,8 @@ exec::task<session_info> client::connect(const session_info& info) {
     return m_impl->connect(info);
 }
 
-exec::task<std::string> client::create(std::string_view path, create_mode mode) {
-    return m_impl->create(path, mode);
+exec::task<std::string> client::create(std::string_view path, create_mode mode, std::span<const acl> acls) {
+    return m_impl->create(path, mode, acls);
 }
 
 exec::task<void> client::remove(std::string_view path, version_t version) {
@@ -233,10 +253,16 @@ exec::task<bool> client::exists(std::string_view path, bool watch) {
     return m_impl->exists(path, watch);
 }
 
-exec::task<void> client::set(
-    std::string_view path, std::span<const std::uint8_t> data, version_t version)
-{
+exec::task<void> client::set(std::string_view path, std::span<const std::uint8_t> data, version_t version) {
     return m_impl->set(path, data, version);
+}
+
+exec::task<std::vector<acl>> client::get_acl(std::string_view path) {
+    return m_impl->get_acl(path);
+}
+
+exec::task<void> client::set_acl(std::string_view path, std::span<const acl> acls, version_t version) {
+    return m_impl->set_acl(path, acls, version);
 }
 
 exec::task<void> client::close() {

@@ -76,4 +76,51 @@ struct event {
     std::string path{};
 };
 
+// ZK ACL permission bits, combined via bitwise operators on the type.
+// `remove` is named after our public client::remove() (the ZK protocol calls
+// it DELETE, but `delete` is a C++ keyword and so can't be an enumerator).
+enum class acl_perm {
+    none = 0,
+    read = 0x01,
+    write = 0x02,
+    create = 0x04,
+    remove = 0x08,
+    admin = 0x10,
+    all = 0x1f,
+};
+
+constexpr acl_perm operator|(acl_perm a, acl_perm b) noexcept {
+    using u = std::underlying_type_t<acl_perm>;
+    return static_cast<acl_perm>(static_cast<u>(a) | static_cast<u>(b));
+}
+
+constexpr acl_perm operator&(acl_perm a, acl_perm b) noexcept {
+    using u = std::underlying_type_t<acl_perm>;
+    return static_cast<acl_perm>(static_cast<u>(a) & static_cast<u>(b));
+}
+
+constexpr acl_perm operator~(acl_perm a) noexcept {
+    using u = std::underlying_type_t<acl_perm>;
+    return static_cast<acl_perm>(~static_cast<u>(a));
+}
+
+constexpr acl_perm& operator|=(acl_perm& a, acl_perm b) noexcept {
+    a = a | b;
+    return a;
+}
+
+constexpr acl_perm& operator&=(acl_perm& a, acl_perm b) noexcept {
+    a = a & b;
+    return a;
+}
+
+// One entry in a znode's ACL list. perms is an OR of acl_perm flags;
+// scheme/id follow ZK's auth scheme conventions (e.g. {"world", "anyone"},
+// {"digest", "user:base64(sha1(user:password))"}, {"ip", "1.2.3.4/16"}).
+struct acl {
+    acl_perm perms{};
+    std::string scheme{};
+    std::string id{};
+};
+
 } // namespace zkpp

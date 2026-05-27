@@ -145,12 +145,37 @@ void encode(std::vector<std::uint8_t>& buf, const exists_req& m) {
 void encode(std::vector<std::uint8_t>& buf, const create_req& m) {
     jute::encode_string(buf, m.path);
     jute::encode_buffer(buf, m.data);
-    encode_open_acl_unsafe(buf);
+    if (m.acls.empty()) {
+        encode_open_acl_unsafe(buf);
+    }
+    else {
+        jute::encode_int32(buf, static_cast<std::int32_t>(m.acls.size()));
+        for (const auto& a : m.acls) {
+            jute::encode_int32(buf, static_cast<std::int32_t>(a.perms));
+            jute::encode_string(buf, a.scheme);
+            jute::encode_string(buf, a.id);
+        }
+    }
     jute::encode_int32(buf, to_wire(m.mode));
 }
 
 void encode(std::vector<std::uint8_t>& buf, const remove_req& m) {
     jute::encode_string(buf, m.path);
+    jute::encode_int32(buf, m.version);
+}
+
+void encode(std::vector<std::uint8_t>& buf, const get_acl_req& m) {
+    jute::encode_string(buf, m.path);
+}
+
+void encode(std::vector<std::uint8_t>& buf, const set_acl_req& m) {
+    jute::encode_string(buf, m.path);
+    jute::encode_int32(buf, static_cast<std::int32_t>(m.acls.size()));
+    for (const auto& a : m.acls) {
+        jute::encode_int32(buf, static_cast<std::int32_t>(a.perms));
+        jute::encode_string(buf, a.scheme);
+        jute::encode_string(buf, a.id);
+    }
     jute::encode_int32(buf, m.version);
 }
 
@@ -231,6 +256,27 @@ exists_resp decode_exists_resp(std::span<const std::uint8_t>& cursor) {
 
 create_resp decode_create_resp(std::span<const std::uint8_t>& cursor) {
     return create_resp{std::string{jute::decode_string(cursor)}};
+}
+
+get_acl_resp decode_get_acl_resp(std::span<const std::uint8_t>& cursor) {
+    auto count = jute::decode_int32(cursor);
+    get_acl_resp r;
+    if (count > 0) {
+        r.acls.reserve(static_cast<std::size_t>(count));
+        for (std::int32_t i = 0; i < count; ++i) {
+            acl a;
+            a.perms = static_cast<acl_perm>(jute::decode_int32(cursor));
+            a.scheme = std::string{jute::decode_string(cursor)};
+            a.id = std::string{jute::decode_string(cursor)};
+            r.acls.push_back(std::move(a));
+        }
+    }
+    r.stat = decode_stat(cursor);
+    return r;
+}
+
+set_acl_resp decode_set_acl_resp(std::span<const std::uint8_t>& cursor) {
+    return set_acl_resp{decode_stat(cursor)};
 }
 
 get_children_resp decode_get_children_resp(std::span<const std::uint8_t>& cursor) {

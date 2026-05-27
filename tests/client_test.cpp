@@ -1,3 +1,4 @@
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <set>
@@ -276,4 +277,84 @@ TEST_CASE("client exists with watch fires node_created when path appears", "[cli
 
     REQUIRE(ev.path == "/zkpp-test-exists");
     REQUIRE(ev.type == zkpp::event_type::node_created);
+}
+
+TEST_CASE("client create atomically applies an explicit acl list", "[client][integration]") {
+    auto env = zkpp::testing::getenv_string("ZKPP_TEST_SERVERS");
+    if (!env) {
+        SKIP("ZKPP_TEST_SERVERS not set; integration test skipped");
+    }
+
+    asio::io_context ctx;
+    zkpp::client c{ctx, make_config(*env)};
+    zkpp::testing::io_thread io{ctx};
+
+    auto driver = [&]() -> exec::task<void> {
+        co_await c.connect();
+
+        std::array<zkpp::acl, 1> acls{
+            zkpp::acl{
+                .perms = zkpp::acl_perm::read | zkpp::acl_perm::write,
+                .scheme = "world",
+                .id = "anyone",
+            },
+        };
+        auto path = co_await c.create(
+            "/zkpp-test-acl-create", zkpp::create_mode::ephemeral, acls);
+        REQUIRE(path == "/zkpp-test-acl-create");
+
+        // Verify the ACL the server stored matches what we asked for, with
+        // no transient OPEN_ACL_UNSAFE window in between.
+        auto fetched = co_await c.get_acl("/zkpp-test-acl-create");
+        REQUIRE(fetched.size() == 1);
+        REQUIRE(fetched[0].perms == (zkpp::acl_perm::read | zkpp::acl_perm::write));
+        REQUIRE(fetched[0].scheme == "world");
+        REQUIRE(fetched[0].id == "anyone");
+
+        co_await c.close();
+    };
+
+    stdexec::sync_wait(driver());
+}
+
+TEST_CASE("client set_acl + get_acl round-trip narrows and reads back the acl", "[client][integration]") {
+    auto env = zkpp::testing::getenv_string("ZKPP_TEST_SERVERS");
+    if (!env) {
+        SKIP("ZKPP_TEST_SERVERS not set; integration test skipped");
+    }
+
+    asio::io_context ctx;
+    zkpp::client c{ctx, make_config(*env)};
+    zkpp::testing::io_thread io{ctx};
+
+    auto driver = [&]() -> exec::task<void> {
+        co_await c.connect();
+
+        // create always lands as OPEN_ACL_UNSAFE; narrow it after the fact.
+        auto path = co_await c.create("/zkpp-test-acl", zkpp::create_mode::ephemeral);
+        REQUIRE(path == "/zkpp-test-acl");
+
+        auto initial = co_await c.get_acl("/zkpp-test-acl");
+        REQUIRE(initial.size() == 1);
+        REQUIRE(initial[0].perms == zkpp::acl_perm::all);
+        REQUIRE(initial[0].scheme == "world");
+        REQUIRE(initial[0].id == "anyone");
+
+        std::array<zkpp::acl, 1> narrow{
+            zkpp::acl{
+                .perms = zkpp::acl_perm::read,
+                .scheme = "world",
+                .id = "anyone",
+            },
+        };
+        co_await c.set_acl("/zkpp-test-acl", narrow, -1);
+
+        auto after = co_await c.get_acl("/zkpp-test-acl");
+        REQUIRE(after.size() == 1);
+        REQUIRE(after[0].perms == zkpp::acl_perm::read);
+
+        co_await c.close();
+    };
+
+    stdexec::sync_wait(driver());
 }
