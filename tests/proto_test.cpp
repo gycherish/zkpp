@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cstdint>
 #include <limits>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -256,7 +257,8 @@ TEST_CASE("proto create_req encodes path + data + open_acl_unsafe + flags", "[pr
     REQUIRE(zkpp::jute::decode_int32(cursor) == 31);
     REQUIRE(zkpp::jute::decode_string(cursor) == "world");
     REQUIRE(zkpp::jute::decode_string(cursor) == "anyone");
-    REQUIRE(zkpp::jute::decode_int32(cursor) == static_cast<std::int32_t>(zkpp::create_mode::ephemeral));
+    // ZK wire value for EPHEMERAL is 1 (regardless of how the public enum is laid out).
+    REQUIRE(zkpp::jute::decode_int32(cursor) == 1);
     REQUIRE(cursor.empty());
 }
 
@@ -412,7 +414,7 @@ TEST_CASE("proto get_children_resp round-trip", "[proto]") {
 
     std::span<const std::uint8_t> cursor{buf};
     auto r = zkpp::proto::decode_get_children_resp(cursor);
-    REQUIRE(r.children == std::vector<std::string>{"a", "b", "c"});
+    REQUIRE(r.children == std::set<std::string>{"a", "b", "c"});
     REQUIRE(cursor.empty());
 }
 

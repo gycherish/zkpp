@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -117,7 +118,7 @@ struct get_children_req {
 };
 
 struct get_children_resp {
-    std::vector<std::string> children;
+    std::set<std::string> children;
 };
 
 struct set_watches_req {

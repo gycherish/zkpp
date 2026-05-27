@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -30,57 +31,37 @@ void encode_string_vector(std::vector<std::uint8_t>& buf, std::span<const std::s
     }
 }
 
-std::vector<std::string> decode_string_vector(std::span<const std::uint8_t>& cursor) {
-    auto count = jute::decode_int32(cursor);
-    if (count <= 0) {
-        return {};
-    }
-    std::vector<std::string> out;
-    out.reserve(static_cast<std::size_t>(count));
-    for (std::int32_t i = 0; i < count; ++i) {
-        out.emplace_back(jute::decode_string(cursor));
-    }
-    return out;
-}
-
 event_type to_event_type(std::int32_t wire) noexcept {
     switch (wire) {
-    case 1: {
-        return event_type::node_created;
-    }
-    case 2: {
-        return event_type::node_deleted;
-    }
-    case 3: {
-        return event_type::node_data_changed;
-    }
-    case 4: {
-        return event_type::node_children_changed;
-    }
-    default: {
-        return event_type::none;
-    }
+    case 1: return event_type::node_created;
+    case 2: return event_type::node_deleted;
+    case 3: return event_type::node_data_changed;
+    case 4: return event_type::node_children_changed;
+    default: return event_type::none;
     }
 }
 
 session_state to_session_state(std::int32_t wire) noexcept {
     switch (wire) {
-    case 0: {
-        return session_state::closed;
+    case 0: return session_state::closed;
+    case 1: return session_state::connecting;
+    case 3: return session_state::connected;
+    case -112: return session_state::expired;
+    default: return session_state::closed;
     }
-    case 1: {
-        return session_state::connecting;
+}
+
+// Wire values for CreateMode flags as defined by ZK's protocol; not derived
+// from the enum's underlying numeric value so the public enum stays decoupled
+// from the wire format.
+std::int32_t to_wire(create_mode m) noexcept {
+    switch (m) {
+    case create_mode::persistent: return 0;
+    case create_mode::ephemeral: return 1;
+    case create_mode::persistent_sequential: return 2;
+    case create_mode::ephemeral_sequential: return 3;
     }
-    case 3: {
-        return session_state::connected;
-    }
-    case -112: {
-        return session_state::expired;
-    }
-    default: {
-        return session_state::closed;
-    }
-    }
+    return 0;
 }
 
 } // namespace
@@ -165,7 +146,7 @@ void encode(std::vector<std::uint8_t>& buf, const create_req& m) {
     jute::encode_string(buf, m.path);
     jute::encode_buffer(buf, m.data);
     encode_open_acl_unsafe(buf);
-    jute::encode_int32(buf, static_cast<std::int32_t>(m.mode));
+    jute::encode_int32(buf, to_wire(m.mode));
 }
 
 void encode(std::vector<std::uint8_t>& buf, const remove_req& m) {
@@ -253,7 +234,15 @@ create_resp decode_create_resp(std::span<const std::uint8_t>& cursor) {
 }
 
 get_children_resp decode_get_children_resp(std::span<const std::uint8_t>& cursor) {
-    return get_children_resp{decode_string_vector(cursor)};
+    auto count = jute::decode_int32(cursor);
+    get_children_resp r;
+    if (count <= 0) {
+        return r;
+    }
+    for (std::int32_t i = 0; i < count; ++i) {
+        r.children.insert(std::string{jute::decode_string(cursor)});
+    }
+    return r;
 }
 
 event decode_watcher_event(std::span<const std::uint8_t>& cursor) {

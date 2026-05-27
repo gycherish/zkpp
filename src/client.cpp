@@ -129,11 +129,7 @@ public:
         auto resp_bytes = co_await m_mux.submit(proto::opcode::get_children, body);
         std::span<const std::uint8_t> cursor{resp_bytes};
         auto resp = proto::decode_get_children_resp(cursor);
-        std::set<std::string> out;
-        for (auto& c : resp.children) {
-            out.insert(std::move(c));
-        }
-        co_return out;
+        co_return std::move(resp.children);
     }
 
     exec::task<bool> exists(std::string_view path, bool watch) {
