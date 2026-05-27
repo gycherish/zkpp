@@ -185,6 +185,25 @@ public:
         co_await m_mux.submit(proto::opcode::set_acl, body);
     }
 
+    exec::task<void> add_digest_auth(std::string_view user, std::string_view password) {
+        std::string cred;
+        cred.reserve(user.size() + 1 + password.size());
+        cred.append(user);
+        cred.push_back(':');
+        cred.append(password);
+
+        std::vector<std::uint8_t> body;
+        proto::encode(body, proto::auth_req{
+            .type = 0,
+            .scheme = proto::scheme_digest,
+            .auth = std::span<const std::uint8_t>{
+                reinterpret_cast<const std::uint8_t*>(cred.data()),
+                cred.size(),
+            },
+        });
+        co_await m_mux.submit_auth(body);
+    }
+
     exec::task<void> close() {
         m_mux.close();
         co_await m_scope.on_empty();
@@ -263,6 +282,10 @@ exec::task<std::vector<acl>> client::get_acl(std::string_view path) {
 
 exec::task<void> client::set_acl(std::string_view path, std::span<const acl> acls, version_t version) {
     return m_impl->set_acl(path, acls, version);
+}
+
+exec::task<void> client::add_digest_auth(std::string_view user, std::string_view password) {
+    return m_impl->add_digest_auth(user, password);
 }
 
 exec::task<void> client::close() {

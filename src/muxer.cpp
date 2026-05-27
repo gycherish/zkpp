@@ -78,6 +78,34 @@ void muxer::release_write() noexcept {
     h.resume();
 }
 
+auto muxer::acquire_auth() {
+    struct awaiter {
+        muxer* m;
+        bool await_ready() noexcept {
+            if (m->m_authing) {
+                return false;
+            }
+            m->m_authing = true;
+            return true;
+        }
+        void await_suspend(std::coroutine_handle<> h) noexcept {
+            m->m_auth_waiters.push(h);
+        }
+        void await_resume() noexcept {}
+    };
+    return awaiter{this};
+}
+
+void muxer::release_auth() noexcept {
+    if (m_auth_waiters.empty()) {
+        m_authing = false;
+        return;
+    }
+    auto h = m_auth_waiters.front();
+    m_auth_waiters.pop();
+    h.resume();
+}
+
 auto muxer::await_pending(pending& slot, xid_t xid) {
     struct awaiter {
         muxer* m;
@@ -135,14 +163,57 @@ exec::task<std::vector<std::uint8_t>> muxer::submit(
     co_return co_await await_pending(slot, xid);
 }
 
+exec::task<void> muxer::submit_auth(std::span<const std::uint8_t> body) {
+    if (m_shutdown) {
+        throw std::system_error{make_error_code(errc::closed)};
+    }
+
+    co_await acquire_auth();
+
+    pending slot;
+    m_pending[proto::xid_auth] = &slot;
+
+    std::vector<std::uint8_t> frame;
+    proto::encode(frame, proto::request_header{
+        .xid = proto::xid_auth,
+        .op = proto::opcode::auth,
+    });
+    frame.insert(frame.end(), body.begin(), body.end());
+
+    co_await acquire_write();
+    std::exception_ptr write_error;
+    try {
+        co_await m_conn.write_frame(frame);
+    }
+    catch (...) {
+        write_error = std::current_exception();
+    }
+    release_write();
+
+    if (write_error) {
+        m_pending.erase(proto::xid_auth);
+        release_auth();
+        std::rethrow_exception(as_connection_loss(write_error));
+    }
+
+    std::exception_ptr resume_error;
+    try {
+        co_await await_pending(slot, proto::xid_auth);
+    }
+    catch (...) {
+        resume_error = std::current_exception();
+    }
+    release_auth();
+    if (resume_error) {
+        std::rethrow_exception(resume_error);
+    }
+}
+
 void muxer::dispatch(std::vector<std::uint8_t>& frame) {
     std::span<const std::uint8_t> cursor{frame};
     auto header = proto::decode_reply_header(cursor);
 
-    if (header.xid == proto::xid_ping
-        || header.xid == proto::xid_set_watches
-        || header.xid == proto::xid_auth)
-    {
+    if (header.xid == proto::xid_ping || header.xid == proto::xid_set_watches) {
         // Out-of-band reply with no pending caller. Body is ignored.
         return;
     }

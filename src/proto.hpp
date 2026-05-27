@@ -17,6 +17,11 @@ inline constexpr xid_t xid_ping = -2;
 inline constexpr xid_t xid_auth = -4;
 inline constexpr xid_t xid_set_watches = -8;
 
+// ZK built-in auth scheme names that the client refers to by string at the
+// wire boundary. Keep these here so callers don't sprinkle string literals
+// across the codebase.
+inline constexpr std::string_view scheme_digest = "digest";
+
 // Wire opcodes (subset of ZK's OpCode table that this client uses).
 enum class opcode : std::int32_t {
     notification = 0,
@@ -40,7 +45,6 @@ enum class opcode : std::int32_t {
 errc map_zk_err(std::int32_t code) noexcept;
 std::int32_t to_zk_err(errc e) noexcept;
 
-// ===== Wire messages =====
 struct request_header {
     xid_t xid;
     opcode op;

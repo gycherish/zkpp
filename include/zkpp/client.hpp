@@ -46,6 +46,20 @@ public:
     exec::task<void> set(std::string_view path, std::span<const std::uint8_t> data, version_t version = any_version);
     exec::task<std::vector<acl>> get_acl(std::string_view path);
     exec::task<void> set_acl(std::string_view path, std::span<const acl> acls, version_t version = any_version);
+    // Attaches a digest-scheme identity to the current session. The server
+    // hashes "user:password" and adds the resulting principal to the
+    // session's identity list, so subsequent operations can satisfy ACLs
+    // whose id is "user:base64(sha1(user:password))". Persists across
+    // transparent reconnects within the session; lost on session expiry.
+    // Must be called after connect(); concurrent calls are serialised
+    // internally. Throws errc::auth_failed only on protocol-level rejection
+    // (ZK's digest provider accepts any well-formed user:password).
+    //
+    // Other ZK schemes (world, ip, auth) don't need add_*_auth -- world is
+    // implicit, ip is derived server-side from the socket, and auth in an
+    // ACL refers to whatever identities have already been added. sasl and
+    // x509 require multi-round / TLS-derived auth and are out of scope.
+    exec::task<void> add_digest_auth(std::string_view user, std::string_view password);
     exec::task<void> close();
     exec::task<event> next_event();
 

@@ -317,6 +317,30 @@ TEST_CASE("client create atomically applies an explicit acl list", "[client][int
     stdexec::sync_wait(driver());
 }
 
+TEST_CASE("client add_digest_auth completes a digest handshake", "[client][integration]") {
+    auto env = zkpp::testing::getenv_string("ZKPP_TEST_SERVERS");
+    if (!env) {
+        SKIP("ZKPP_TEST_SERVERS not set; integration test skipped");
+    }
+
+    asio::io_context ctx;
+    zkpp::client c{ctx, make_config(*env)};
+    zkpp::testing::io_thread io{ctx};
+
+    auto driver = [&]() -> exec::task<void> {
+        co_await c.connect();
+        // ZK's digest provider accepts any well-formed user:password and
+        // hashes it into a session principal -- success means the wire
+        // round-trip works. The second call exercises the internal auth
+        // serialisation lock.
+        co_await c.add_digest_auth("alice", "secret");
+        co_await c.add_digest_auth("alice", "secret");
+        co_await c.close();
+    };
+
+    stdexec::sync_wait(driver());
+}
+
 TEST_CASE("client set_acl + get_acl round-trip narrows and reads back the acl", "[client][integration]") {
     auto env = zkpp::testing::getenv_string("ZKPP_TEST_SERVERS");
     if (!env) {

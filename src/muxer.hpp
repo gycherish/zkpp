@@ -47,6 +47,13 @@ public:
         proto::opcode op,
         std::span<const std::uint8_t> body);
 
+    // Specialised submit for AuthPacket: uses the fixed xid_auth, serialises
+    // against any other in-flight auth (replies cannot be demultiplexed by
+    // xid since they all carry xid_auth). Returns the empty response body on
+    // success; throws errc::auth_failed (or another mapped errc) if the
+    // server rejects the credential.
+    exec::task<void> submit_auth(std::span<const std::uint8_t> body);
+
     // Outer run loop. Drives reader + heartbeat for one session attempt; on
     // a transient connection loss attempts conn::reconnect_within plus a
     // set_watches replay, then resumes. Exits cleanly when close() is called,
@@ -79,11 +86,20 @@ private:
     bool m_writing{false};
     std::queue<std::coroutine_handle<>> m_write_waiters;
 
+    // Cooperative auth lock: ZK auth replies all carry xid_auth so there is
+    // no way to demultiplex concurrent in-flight auth requests on the wire.
+    // We serialise add_auth callers so only one auth round-trip is in flight.
+    bool m_authing{false};
+    std::queue<std::coroutine_handle<>> m_auth_waiters;
+
     bool m_shutdown{false};
     asio::steady_timer* m_heartbeat_timer{nullptr};
 
     auto acquire_write();
     void release_write() noexcept;
+
+    auto acquire_auth();
+    void release_auth() noexcept;
 
     auto await_pending(pending& slot, xid_t xid);
 
