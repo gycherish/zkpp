@@ -25,7 +25,7 @@ TEST_CASE("muxer round-trips an exists request for /", "[muxer][integration]") {
     auto servers = zkpp::parse_servers(*env);
 
     asio::io_context ctx;
-    zkpp::conn c{ctx};
+    zkpp::conn c{ctx, std::chrono::seconds{5}, false};
     zkpp::testing::io_thread io{ctx};
 
     zkpp::session_info session{};
@@ -66,7 +66,7 @@ TEST_CASE("muxer surfaces no_node for get on a missing path", "[muxer][integrati
     auto servers = zkpp::parse_servers(*env);
 
     asio::io_context ctx;
-    zkpp::conn c{ctx};
+    zkpp::conn c{ctx, std::chrono::seconds{5}, false};
     zkpp::testing::io_thread io{ctx};
 
     zkpp::session_info session{};
@@ -111,7 +111,7 @@ TEST_CASE("muxer submit on closed socket throws connection_loss", "[muxer][integ
     auto servers = zkpp::parse_servers(*env);
 
     asio::io_context ctx;
-    zkpp::conn c{ctx};
+    zkpp::conn c{ctx, std::chrono::seconds{5}, false};
     zkpp::testing::io_thread io{ctx};
 
     auto setup = [&]() -> exec::task<void> {
@@ -154,7 +154,7 @@ TEST_CASE("muxer heartbeat keeps the session alive past its timeout", "[muxer][i
     auto servers = zkpp::parse_servers(*env);
 
     asio::io_context ctx;
-    zkpp::conn c{ctx};
+    zkpp::conn c{ctx, std::chrono::seconds{5}, false};
     zkpp::testing::io_thread io{ctx};
 
     zkpp::session_info session{};

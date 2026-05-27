@@ -61,7 +61,7 @@ TEST_CASE("conn::parse_servers rejects empty input", "[conn]") {
 
 TEST_CASE("conn::connect_any throws connection_loss when all servers fail", "[conn]") {
     asio::io_context ctx;
-    zkpp::conn c{ctx};
+    zkpp::conn c{ctx, std::chrono::seconds{5}, false};
 
     auto servers = zkpp::parse_servers("127.0.0.1:1,127.0.0.1:2");
 
@@ -84,7 +84,7 @@ TEST_CASE("conn::connect_any throws connection_loss when all servers fail", "[co
 
 TEST_CASE("conn::connect_any throws bad_arguments for empty server list", "[conn]") {
     asio::io_context ctx;
-    zkpp::conn c{ctx};
+    zkpp::conn c{ctx, std::chrono::seconds{5}, false};
 
     std::vector<zkpp::server_endpoint> empty;
 
@@ -105,6 +105,7 @@ TEST_CASE("conn::connect_any throws bad_arguments for empty server list", "[conn
     REQUIRE(got_bad_arguments);
 }
 
+
 TEST_CASE("conn handshake gets a session id from local zk", "[conn][integration]") {
     auto env = zkpp::testing::getenv_string("ZKPP_TEST_SERVERS");
     if (!env) {
@@ -113,7 +114,7 @@ TEST_CASE("conn handshake gets a session id from local zk", "[conn][integration]
     auto servers = zkpp::parse_servers(*env);
 
     asio::io_context ctx;
-    zkpp::conn c{ctx};
+    zkpp::conn c{ctx, std::chrono::seconds{5}, false};
 
     zkpp::session_info session{};
 
@@ -137,7 +138,7 @@ TEST_CASE("conn handshake surfaces session_expired for stale session", "[conn][i
     auto servers = zkpp::parse_servers(*env);
 
     asio::io_context ctx;
-    zkpp::conn c{ctx};
+    zkpp::conn c{ctx, std::chrono::seconds{5}, false};
 
     zkpp::session_info stale{
         .session_id = 0xDEADBEEF,

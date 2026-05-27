@@ -28,7 +28,7 @@ public:
         : m_ctx{ctx},
           m_cfg{cfg},
           m_servers{parse_servers(cfg.servers)},
-          m_conn{ctx},
+          m_conn{ctx, cfg.conn_timeout, cfg.read_only},
           m_mux{m_conn, m_registry, m_event_queue}
     {}
 

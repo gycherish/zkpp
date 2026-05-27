@@ -25,7 +25,7 @@ std::vector<server_endpoint> parse_servers(std::string_view csv);
 
 class conn {
 public:
-    explicit conn(asio::io_context& ctx);
+    conn(asio::io_context& ctx, std::chrono::milliseconds conn_timeout, bool read_only);
 
     conn(const conn&) = delete;
     conn& operator=(const conn&) = delete;
@@ -65,6 +65,8 @@ private:
     asio::io_context& m_ctx;
     asio::ip::tcp::socket m_sock;
     std::vector<std::uint8_t> m_write_hdr;
+    std::chrono::milliseconds m_conn_timeout;
+    bool m_read_only;
     // Round-robin cursor into the servers list. Bumps past whichever server
     // we last successfully connected to, so the next attempt starts on a
     // different node -- the failed one is likely still down.

@@ -19,6 +19,8 @@
 #include <asio/ip/tcp.hpp>
 #include <exec/asio/use_sender.hpp>
 #include <exec/task.hpp>
+#include <exec/when_any.hpp>
+#include <stdexec/execution.hpp>
 #include "zkpp/error.hpp"
 #include "zkpp/types.hpp"
 #include "jute.hpp"
@@ -27,6 +29,27 @@
 namespace zkpp {
 
 namespace {
+
+// Races `op` against a timer of `timeout`. The first to complete wins; the
+// loser is cancelled via stop_token propagation -- exec::asio::use_sender
+// binds the receiver's stop_token to asio's cancellation_signal, so a pending
+// async op is properly aborted on the asio side. If the timer wins, throws
+// operation_timeout; otherwise the op's value/error is forwarded.
+template <typename Op>
+exec::task<void> with_timeout(asio::io_context& ctx, Op op, std::chrono::milliseconds timeout) {
+    asio::steady_timer timer{ctx};
+    timer.expires_after(timeout);
+
+    bool timed_out = false;
+    co_await exec::when_any(
+        std::move(op),
+        timer.async_wait(exec::asio::use_sender)
+            | stdexec::then([&]() noexcept { timed_out = true; }));
+
+    if (timed_out) {
+        throw std::system_error{make_error_code(errc::operation_timeout)};
+    }
+}
 
 std::string_view trim(std::string_view s) noexcept {
     auto is_space = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
@@ -77,7 +100,12 @@ std::vector<server_endpoint> parse_servers(std::string_view csv) {
     return out;
 }
 
-conn::conn(asio::io_context& ctx) : m_ctx{ctx}, m_sock{ctx} {}
+conn::conn(asio::io_context& ctx, std::chrono::milliseconds conn_timeout, bool read_only)
+    : m_ctx{ctx},
+      m_sock{ctx},
+      m_conn_timeout{conn_timeout},
+      m_read_only{read_only}
+{}
 
 exec::task<void> conn::connect_any(std::span<const server_endpoint> servers) {
     if (servers.empty()) {
@@ -94,9 +122,12 @@ exec::task<void> conn::connect_any(std::span<const server_endpoint> servers) {
             m_sock.close(ignored);
         }
         try {
-            auto endpoints = co_await resolver.async_resolve(
-                srv.host, std::to_string(srv.port), exec::asio::use_sender);
-            co_await asio::async_connect(m_sock, endpoints, exec::asio::use_sender);
+            auto attempt = [&]() -> exec::task<void> {
+                auto endpoints = co_await resolver.async_resolve(
+                    srv.host, std::to_string(srv.port), exec::asio::use_sender);
+                co_await asio::async_connect(m_sock, endpoints, exec::asio::use_sender);
+            };
+            co_await with_timeout(m_ctx, attempt(), m_conn_timeout);
             m_cursor = (idx + 1) % n;
             co_return;
         }
@@ -121,15 +152,18 @@ exec::task<session_info> conn::handshake(
         .timeout_ms = static_cast<std::int32_t>(proposed.count()),
         .session_id = session_in.session_id,
         .password = session_in.password,
-        .read_only = false,
+        .read_only = m_read_only,
     };
 
     std::vector<std::uint8_t> buf;
     proto::encode(buf, req);
-    co_await write_frame(buf);
 
-    buf.clear();
-    co_await read_frame(buf);
+    auto exchange = [&]() -> exec::task<void> {
+        co_await write_frame(buf);
+        buf.clear();
+        co_await read_frame(buf);
+    };
+    co_await with_timeout(m_ctx, exchange(), m_conn_timeout);
 
     std::span<const std::uint8_t> cursor{buf};
     auto resp = proto::decode_connect_resp(cursor);
