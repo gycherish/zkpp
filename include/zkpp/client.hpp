@@ -33,7 +33,7 @@ public:
 
     exec::task<session_info> connect();
     exec::task<session_info> connect(const session_info& info);
-    exec::task<std::string> create(std::string_view path, create_mode mode, std::span<const std::uint8_t> data = {});
+    exec::task<std::string> create(std::string_view path, create_mode mode);
     exec::task<void> remove(std::string_view path, version_t version = any_version);
     exec::task<node_info> get(std::string_view path, bool watch = false);
     exec::task<std::set<std::string>> children(std::string_view path, bool watch = false);

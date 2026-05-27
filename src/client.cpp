@@ -1,23 +1,204 @@
 #include "zkpp/client.hpp"
 
+#include <chrono>
+#include <cstdint>
 #include <memory>
+#include <set>
+#include <span>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
 #include <asio/io_context.hpp>
+#include <exec/async_scope.hpp>
+#include <exec/task.hpp>
+#include "zkpp/error.hpp"
+#include "zkpp/types.hpp"
+#include "conn.hpp"
+#include "muxer.hpp"
+#include "proto.hpp"
+#include "watch.hpp"
 
 namespace zkpp {
 
 class client::impl {
 public:
     impl(asio::io_context& ctx, const client_config& cfg)
-        : m_ctx{ctx}, m_cfg{cfg} {}
+        : m_ctx{ctx},
+          m_cfg{cfg},
+          m_servers{parse_servers(cfg.servers)},
+          m_conn{ctx},
+          m_mux{m_conn, m_registry, m_event_queue}
+    {}
 
     impl(const impl&) = delete;
     impl& operator=(const impl&) = delete;
     impl(impl&&) = delete;
     impl& operator=(impl&&) = delete;
 
+    exec::task<session_info> connect() {
+        return connect_impl(session_info{});
+    }
+
+    exec::task<session_info> connect(const session_info& info) {
+        return connect_impl(info);
+    }
+
+    // Walks every prefix of `path` in order, creating each one if absent. The
+    // last segment carries the caller's `mode`; preceding segments are forced
+    // to persistent (ZK forbids ephemerals from owning children). node_exists
+    // anywhere is treated as "already there, keep going", so calling create on
+    // an existing leaf is idempotent (the existing node's data is left
+    // untouched -- use set for updates, which is why this overload no longer
+    // takes data).
+    exec::task<std::string> create(std::string_view path, create_mode mode) {
+        std::string result;
+        std::size_t pos = 1;
+        while (true) {
+            auto next = path.find('/', pos);
+            bool last = (next == std::string_view::npos);
+            auto seg = last ? path : path.substr(0, next);
+
+            std::vector<std::uint8_t> body;
+            proto::encode(body, proto::create_req{
+                .path = seg,
+                .data = {},
+                .mode = last ? mode : create_mode::persistent,
+            });
+
+            try {
+                auto resp_bytes = co_await m_mux.submit(proto::opcode::create, body);
+                if (last) {
+                    std::span<const std::uint8_t> cursor{resp_bytes};
+                    result = std::move(proto::decode_create_resp(cursor).path);
+                }
+            }
+            catch (const std::system_error& e) {
+                if (e.code() != errc::node_exists) {
+                    throw;
+                }
+                if (last) {
+                    result = path;
+                }
+            }
+
+            if (last) {
+                co_return result;
+            }
+            pos = next + 1;
+        }
+    }
+
+    exec::task<void> remove(std::string_view path, version_t version) {
+        std::vector<std::uint8_t> body;
+        proto::encode(body, proto::remove_req{
+            .path = path,
+            .version = version,
+        });
+        co_await m_mux.submit(proto::opcode::remove, body);
+    }
+
+    exec::task<node_info> get(std::string_view path, bool watch) {
+        if (watch) {
+            m_registry.add(path, watch_kind::data);
+        }
+        std::vector<std::uint8_t> body;
+        proto::encode(body, proto::get_data_req{
+            .path = path,
+            .watch = watch,
+        });
+        auto resp_bytes = co_await m_mux.submit(proto::opcode::get_data, body);
+        std::span<const std::uint8_t> cursor{resp_bytes};
+        auto resp = proto::decode_get_data_resp(cursor);
+        co_return node_info{
+            .stat = resp.stat,
+            .data = std::move(resp.data),
+        };
+    }
+
+    exec::task<std::set<std::string>> children(std::string_view path, bool watch) {
+        if (watch) {
+            m_registry.add(path, watch_kind::children);
+        }
+        std::vector<std::uint8_t> body;
+        proto::encode(body, proto::get_children_req{
+            .path = path,
+            .watch = watch,
+        });
+        auto resp_bytes = co_await m_mux.submit(proto::opcode::get_children, body);
+        std::span<const std::uint8_t> cursor{resp_bytes};
+        auto resp = proto::decode_get_children_resp(cursor);
+        std::set<std::string> out;
+        for (auto& c : resp.children) {
+            out.insert(std::move(c));
+        }
+        co_return out;
+    }
+
+    exec::task<bool> exists(std::string_view path, bool watch) {
+        if (watch) {
+            m_registry.add(path, watch_kind::exists);
+        }
+        std::vector<std::uint8_t> body;
+        proto::encode(body, proto::exists_req{
+            .path = path,
+            .watch = watch,
+        });
+        try {
+            co_await m_mux.submit(proto::opcode::exists, body);
+            co_return true;
+        }
+        catch (const std::system_error& e) {
+            if (e.code() == errc::no_node) {
+                // The watch is still armed on the server side and will fire
+                // when the path is created.
+                co_return false;
+            }
+            throw;
+        }
+    }
+
+    exec::task<void> set(std::string_view path, std::span<const std::uint8_t> data, version_t version) {
+        std::vector<std::uint8_t> body;
+        proto::encode(body, proto::set_data_req{
+            .path = path,
+            .data = data,
+            .version = version,
+        });
+        co_await m_mux.submit(proto::opcode::set_data, body);
+    }
+
+    exec::task<void> close() {
+        m_mux.close();
+        co_await m_scope.on_empty();
+    }
+
+    exec::task<event> next_event() {
+        return m_event_queue.pop();
+    }
+
 private:
+    exec::task<session_info> connect_impl(session_info seed) {
+        co_await m_conn.connect_any(m_servers);
+        auto proposed = seed.session_id == 0
+            ? m_cfg.session_timeout
+            : seed.session_timeout;
+        auto session = co_await m_conn.handshake(seed, proposed);
+        m_session = session;
+        m_scope.spawn(m_mux.run(m_servers, session));
+        co_return session;
+    }
+
     asio::io_context& m_ctx;
     client_config m_cfg;
+    std::vector<server_endpoint> m_servers;
+    conn m_conn;
+    registry m_registry;
+    event_queue m_event_queue;
+    muxer m_mux;
+    session_info m_session{};
+    exec::async_scope m_scope;
 };
 
 client::client(asio::io_context& ctx, const client_config& cfg)
@@ -27,5 +208,47 @@ client::~client() = default;
 
 client::client(client&&) noexcept = default;
 client& client::operator=(client&&) noexcept = default;
+
+exec::task<session_info> client::connect() {
+    return m_impl->connect();
+}
+
+exec::task<session_info> client::connect(const session_info& info) {
+    return m_impl->connect(info);
+}
+
+exec::task<std::string> client::create(std::string_view path, create_mode mode) {
+    return m_impl->create(path, mode);
+}
+
+exec::task<void> client::remove(std::string_view path, version_t version) {
+    return m_impl->remove(path, version);
+}
+
+exec::task<node_info> client::get(std::string_view path, bool watch) {
+    return m_impl->get(path, watch);
+}
+
+exec::task<std::set<std::string>> client::children(std::string_view path, bool watch) {
+    return m_impl->children(path, watch);
+}
+
+exec::task<bool> client::exists(std::string_view path, bool watch) {
+    return m_impl->exists(path, watch);
+}
+
+exec::task<void> client::set(
+    std::string_view path, std::span<const std::uint8_t> data, version_t version)
+{
+    return m_impl->set(path, data, version);
+}
+
+exec::task<void> client::close() {
+    return m_impl->close();
+}
+
+exec::task<event> client::next_event() {
+    return m_impl->next_event();
+}
 
 } // namespace zkpp

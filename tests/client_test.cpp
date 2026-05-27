@@ -1,0 +1,279 @@
+#include <chrono>
+#include <cstdint>
+#include <set>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
+#include <asio/io_context.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <exec/task.hpp>
+#include <stdexec/execution.hpp>
+#include "zkpp/client.hpp"
+#include "zkpp/error.hpp"
+#include "zkpp/types.hpp"
+#include "test_helpers.hpp"
+
+namespace {
+
+zkpp::client_config make_config(std::string servers) {
+    zkpp::client_config cfg;
+    cfg.servers = std::move(servers);
+    return cfg;
+}
+
+} // namespace
+
+TEST_CASE("client basic CRUD against local zk", "[client][integration]") {
+    auto env = zkpp::testing::getenv_string("ZKPP_TEST_SERVERS");
+    if (!env) {
+        SKIP("ZKPP_TEST_SERVERS not set; integration test skipped");
+    }
+
+    asio::io_context ctx;
+    zkpp::client c{ctx, make_config(*env)};
+    zkpp::testing::io_thread io{ctx};
+
+    auto driver = [&]() -> exec::task<void> {
+        auto session = co_await c.connect();
+        REQUIRE(session.session_id != 0);
+
+        auto path = co_await c.create("/zkpp-test-crud", zkpp::create_mode::ephemeral);
+        REQUIRE(path == "/zkpp-test-crud");
+
+        REQUIRE(co_await c.exists("/zkpp-test-crud", false));
+
+        auto node = co_await c.get("/zkpp-test-crud", false);
+        REQUIRE(node.data.empty());
+
+        std::vector<std::uint8_t> payload{0x01, 0x02, 0x03};
+        co_await c.set("/zkpp-test-crud", payload, -1);
+
+        auto node2 = co_await c.get("/zkpp-test-crud", false);
+        REQUIRE(node2.data == payload);
+
+        auto kids = co_await c.children("/", false);
+        REQUIRE(kids.contains("zkpp-test-crud"));
+
+        co_await c.remove("/zkpp-test-crud", -1);
+        REQUIRE_FALSE(co_await c.exists("/zkpp-test-crud", false));
+
+        co_await c.close();
+    };
+
+    stdexec::sync_wait(driver());
+}
+
+TEST_CASE("client create is recursive and creates missing parents as persistent", "[client][integration]") {
+    auto env = zkpp::testing::getenv_string("ZKPP_TEST_SERVERS");
+    if (!env) {
+        SKIP("ZKPP_TEST_SERVERS not set; integration test skipped");
+    }
+
+    asio::io_context ctx;
+    zkpp::client c{ctx, make_config(*env)};
+    zkpp::testing::io_thread io{ctx};
+
+    auto driver = [&]() -> exec::task<void> {
+        co_await c.connect();
+
+        // Clean up any leftovers from a previous run.
+        for (auto p : {"/zkpp-recur/a/b", "/zkpp-recur/a", "/zkpp-recur"}) {
+            try { co_await c.remove(p, -1); }
+            catch (const std::system_error&) { /* ignore */ }
+        }
+
+        // Deepest path does not exist yet; intermediates must be auto-created.
+        auto leaf = co_await c.create("/zkpp-recur/a/b", zkpp::create_mode::persistent);
+        REQUIRE(leaf == "/zkpp-recur/a/b");
+
+        REQUIRE(co_await c.exists("/zkpp-recur", false));
+        REQUIRE(co_await c.exists("/zkpp-recur/a", false));
+        REQUIRE(co_await c.exists("/zkpp-recur/a/b", false));
+
+        // Bottom-up cleanup so the test leaves zk clean.
+        co_await c.remove("/zkpp-recur/a/b", -1);
+        co_await c.remove("/zkpp-recur/a", -1);
+        co_await c.remove("/zkpp-recur", -1);
+
+        co_await c.close();
+    };
+
+    stdexec::sync_wait(driver());
+}
+
+TEST_CASE("client create on an existing path is idempotent", "[client][integration]") {
+    auto env = zkpp::testing::getenv_string("ZKPP_TEST_SERVERS");
+    if (!env) {
+        SKIP("ZKPP_TEST_SERVERS not set; integration test skipped");
+    }
+
+    asio::io_context ctx;
+    zkpp::client c{ctx, make_config(*env)};
+    zkpp::testing::io_thread io{ctx};
+
+    auto driver = [&]() -> exec::task<void> {
+        co_await c.connect();
+
+        try { co_await c.remove("/zkpp-idem", -1); }
+        catch (const std::system_error&) { /* ignore */ }
+
+        auto p1 = co_await c.create("/zkpp-idem", zkpp::create_mode::persistent);
+        REQUIRE(p1 == "/zkpp-idem");
+
+        // Second create must not throw; the existing node is left untouched.
+        auto p2 = co_await c.create("/zkpp-idem", zkpp::create_mode::persistent);
+        REQUIRE(p2 == "/zkpp-idem");
+
+        auto node = co_await c.get("/zkpp-idem", false);
+        REQUIRE(node.data.empty());
+
+        co_await c.remove("/zkpp-idem", -1);
+        co_await c.close();
+    };
+
+    stdexec::sync_wait(driver());
+}
+
+TEST_CASE("client sequential create returns a suffixed path", "[client][integration]") {
+    auto env = zkpp::testing::getenv_string("ZKPP_TEST_SERVERS");
+    if (!env) {
+        SKIP("ZKPP_TEST_SERVERS not set; integration test skipped");
+    }
+
+    asio::io_context ctx;
+    zkpp::client c{ctx, make_config(*env)};
+    zkpp::testing::io_thread io{ctx};
+
+    auto driver = [&]() -> exec::task<void> {
+        co_await c.connect();
+        auto p = co_await c.create("/zkpp-seq-", zkpp::create_mode::ephemeral_sequential);
+        REQUIRE(p.size() > std::string_view{"/zkpp-seq-"}.size());
+        REQUIRE(p.starts_with("/zkpp-seq-"));
+        co_await c.close();
+    };
+
+    stdexec::sync_wait(driver());
+}
+
+TEST_CASE("client get with watch delivers node_data_changed when another session writes", "[client][integration]") {
+    auto env = zkpp::testing::getenv_string("ZKPP_TEST_SERVERS");
+    if (!env) {
+        SKIP("ZKPP_TEST_SERVERS not set; integration test skipped");
+    }
+
+    asio::io_context ctx;
+    zkpp::client watcher{ctx, make_config(*env)};
+    zkpp::client mutator{ctx, make_config(*env)};
+    zkpp::testing::io_thread io{ctx};
+
+    zkpp::event ev{};
+
+    auto driver = [&]() -> exec::task<void> {
+        co_await watcher.connect();
+        co_await mutator.connect();
+
+        // Mutator sets up the node; watcher watches it.
+        (void) co_await mutator.create("/zkpp-test-watch", zkpp::create_mode::ephemeral);
+        (void) co_await watcher.get("/zkpp-test-watch", true);
+
+        // Mutator writes, expect the watcher to see a node_data_changed event.
+        std::vector<std::uint8_t> payload{0xAB};
+        co_await mutator.set("/zkpp-test-watch", payload, -1);
+
+        ev = co_await watcher.next_event();
+
+        co_await watcher.close();
+        co_await mutator.close();
+    };
+
+    stdexec::sync_wait(driver());
+
+    REQUIRE(ev.path == "/zkpp-test-watch");
+    REQUIRE(ev.type == zkpp::event_type::node_data_changed);
+    REQUIRE(ev.state == zkpp::session_state::connected);
+}
+
+TEST_CASE("client close emits terminal closed event then makes next_event throw", "[client][integration]") {
+    auto env = zkpp::testing::getenv_string("ZKPP_TEST_SERVERS");
+    if (!env) {
+        SKIP("ZKPP_TEST_SERVERS not set; integration test skipped");
+    }
+
+    asio::io_context ctx;
+    zkpp::client c{ctx, make_config(*env)};
+    zkpp::testing::io_thread io{ctx};
+
+    bool got_closed_event = false;
+    bool subsequent_throws_closed = false;
+    bool business_throws_closed = false;
+
+    auto driver = [&]() -> exec::task<void> {
+        co_await c.connect();
+        co_await c.close();
+
+        auto terminal = co_await c.next_event();
+        got_closed_event =
+            (terminal.state == zkpp::session_state::closed)
+            && (terminal.type == zkpp::event_type::none);
+
+        try {
+            (void) co_await c.next_event();
+        }
+        catch (const std::system_error& e) {
+            subsequent_throws_closed = (e.code() == zkpp::errc::closed);
+        }
+
+        try {
+            (void) co_await c.exists("/", false);
+        }
+        catch (const std::system_error& e) {
+            business_throws_closed = (e.code() == zkpp::errc::closed);
+        }
+    };
+
+    stdexec::sync_wait(driver());
+
+    REQUIRE(got_closed_event);
+    REQUIRE(subsequent_throws_closed);
+    REQUIRE(business_throws_closed);
+}
+
+TEST_CASE("client exists with watch fires node_created when path appears", "[client][integration]") {
+    auto env = zkpp::testing::getenv_string("ZKPP_TEST_SERVERS");
+    if (!env) {
+        SKIP("ZKPP_TEST_SERVERS not set; integration test skipped");
+    }
+
+    asio::io_context ctx;
+    zkpp::client watcher{ctx, make_config(*env)};
+    zkpp::client mutator{ctx, make_config(*env)};
+    zkpp::testing::io_thread io{ctx};
+
+    zkpp::event ev{};
+
+    auto driver = [&]() -> exec::task<void> {
+        co_await watcher.connect();
+        co_await mutator.connect();
+
+        // Ensure the path does not exist; arm the exists watch on it.
+        try { co_await mutator.remove("/zkpp-test-exists", -1); }
+        catch (const std::system_error&) { /* ignore if absent */ }
+
+        bool present = co_await watcher.exists("/zkpp-test-exists", true);
+        REQUIRE_FALSE(present);
+
+        (void) co_await mutator.create("/zkpp-test-exists", zkpp::create_mode::ephemeral);
+
+        ev = co_await watcher.next_event();
+
+        co_await watcher.close();
+        co_await mutator.close();
+    };
+
+    stdexec::sync_wait(driver());
+
+    REQUIRE(ev.path == "/zkpp-test-exists");
+    REQUIRE(ev.type == zkpp::event_type::node_created);
+}
