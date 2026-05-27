@@ -5,6 +5,8 @@
 
 namespace zkpp {
 
+/// Error codes raised by zkpp APIs through std::system_error built from
+/// zkpp_category(). Match via e.code() == errc::xxx.
 enum class errc {
     ok = 0,
 
