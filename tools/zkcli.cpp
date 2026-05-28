@@ -125,12 +125,12 @@ std::span<const std::uint8_t> as_bytes(std::string_view s) noexcept {
     return {reinterpret_cast<const std::uint8_t*>(s.data()), s.size()};
 }
 
-zkpp::create_mode pick_create_mode(bool ephemeral, bool sequential) noexcept {
+zkpp::create_mode pick_create_mode(bool persistent, bool sequential) noexcept {
     using m = zkpp::create_mode;
-    if (ephemeral && sequential) return m::ephemeral_sequential;
-    if (ephemeral)               return m::ephemeral;
-    if (sequential)              return m::persistent_sequential;
-    return m::persistent;
+    if (persistent && sequential) return m::persistent_sequential;
+    if (persistent)               return m::persistent;
+    if (sequential)              return m::ephemeral_sequential;
+    return m::ephemeral;
 }
 
 // One ZK operation, declared as data. `configure` wires the subcommand's
@@ -181,19 +181,19 @@ command cmd_set() {
 command cmd_create() {
     return {
         "create",
-        "create a node, optionally ephemeral and/or sequential",
+        "create a node (ephemeral by default)",
         [](argparse::ArgumentParser& p) {
             p.add_argument("path").help("node path to create");
             p.add_argument("data")
                 .nargs(argparse::nargs_pattern::optional)
                 .default_value(std::string{})
                 .help("initial data, written after create");
-            p.add_argument("-e", "--ephemeral").flag().help("create an ephemeral node");
+            p.add_argument("-p", "--persistent").flag().help("create a persistent node");
             p.add_argument("-s", "--sequential").flag().help("create a sequential node");
         },
         [](zkpp::client& c, const argparse::ArgumentParser& p,
            std::ostream& out) -> exec::task<void> {
-            auto mode = pick_create_mode(p.get<bool>("--ephemeral"), p.get<bool>("--sequential"));
+            auto mode = pick_create_mode(p.get<bool>("--persistent"), p.get<bool>("--sequential"));
             auto created = co_await c.create(p.get<std::string>("path"), mode);
             // create itself carries no data; write it separately if provided.
             // This is not atomic with the create -- acceptable for a CLI.
@@ -392,14 +392,12 @@ exec::task<void> event_printer(zkpp::client& zk) {
         while (true) {
             zkpp::event ev = co_await zk.next_event();
             std::ostringstream s;
-            s << "\n";
             if (ev.type == zkpp::event_type::none) {
                 s << "[state] " << session_state_str(ev.state) << "\n";
             }
             else {
                 s << "[event] " << event_type_str(ev.type) << " " << ev.path << "\n";
             }
-            s << prompt;
             std::cout << s.str() << std::flush;
         }
     }
@@ -416,12 +414,7 @@ exec::task<void> run_interactive(asio::io_context& ctx, exec::async_scope& scope
     auto stop_token = co_await stdexec::get_stop_token();
     while (!stop_token.stop_requested()) {
         std::cout << prompt << std::flush;
-        try {
-            co_await asio::async_read_until(stdin_stream, buf, '\n', exec::asio::use_sender);
-        }
-        catch (const std::exception&) {
-            break;  // end of input (Ctrl-D / closed pipe)
-        }
+        co_await asio::async_read_until(stdin_stream, buf, '\n', exec::asio::use_sender);
         std::istream is(&buf);
         std::string line;
         std::getline(is, line);
@@ -487,7 +480,7 @@ int main(int argc, char** argv) {
         auto zk_cfg = cli.get_client_config();
         zkpp::client zk{ctx, zk_cfg};
 
-        auto stop = [&]() -> exec::task<void> { 
+        auto stop = [&]() -> exec::task<void> {
             signals.cancel();
             scope.request_stop();
             co_await zk.close();
