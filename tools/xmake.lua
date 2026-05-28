@@ -1,0 +1,5 @@
+target("zkcli")
+    set_kind("binary")
+    add_files("*.cpp")
+    add_deps("zkpp")
+    add_packages("asio", "stdexec", "argparse")

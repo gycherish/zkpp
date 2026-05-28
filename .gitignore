@@ -5,3 +5,4 @@
 .xmake
 build
 install
+include/zkpp/config.hpp

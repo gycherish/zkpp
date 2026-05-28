@@ -1,0 +1,13 @@
+#pragma once
+
+#include <string_view>
+
+namespace zkpp {
+
+inline constexpr std::string_view version = "${VERSION}";
+inline constexpr std::string_view version_major = "${VERSION_MAJOR}";
+inline constexpr std::string_view version_minor = "${VERSION_MINOR}";
+inline constexpr std::string_view version_patch = "${VERSION_ALTER}";
+inline constexpr std::string_view version_build = "${VERSION_BUILD}";
+
+} // namespace zkpp
