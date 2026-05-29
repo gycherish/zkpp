@@ -382,6 +382,15 @@ exec::task<void> muxer::run(
             co_return;
         }
 
+        // Connection dropped: surface a connecting state so consumers can see
+        // the reconnect window (connecting -> connected on success, or
+        // connecting -> expired if the session is lost).
+        m_event_queue.push(event{
+            .state = session_state::connecting,
+            .type = event_type::none,
+            .path = {},
+        });
+
         // Try to reconnect within the session's remaining lifetime.
         try {
             session = co_await m_conn.reconnect_within(servers, session_deadline, session);
