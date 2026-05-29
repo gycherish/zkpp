@@ -46,13 +46,13 @@ public:
     }
 
     // Walks every prefix of `path` in order, creating each one if absent. The
-    // last segment carries the caller's `mode`; preceding segments are forced
-    // to persistent (ZK forbids ephemerals from owning children). node_exists
-    // anywhere is treated as "already there, keep going", so calling create on
-    // an existing leaf is idempotent (the existing node's data is left
-    // untouched -- use set for updates, which is why this overload no longer
-    // takes data).
-    exec::task<std::string> create(std::string_view path, create_mode mode, std::span<const acl> acls) {
+    // last segment carries the caller's `mode` and `data`; preceding segments
+    // are forced to persistent (ZK forbids ephemerals from owning children)
+    // and created empty. node_exists anywhere is treated as "already there,
+    // keep going", so calling create on an existing leaf is idempotent -- the
+    // existing node's data is left untouched (use set to overwrite).
+    exec::task<std::string> create(std::string_view path, create_mode mode,
+                                   std::span<const std::uint8_t> data, std::span<const acl> acls) {
         std::string result;
         std::size_t pos = 1;
         while (true) {
@@ -63,7 +63,7 @@ public:
             std::vector<std::uint8_t> body;
             proto::encode(body, proto::create_req{
                 .path = seg,
-                .data = {},
+                .data = last ? data : std::span<const std::uint8_t>{},
                 .acls = acls,
                 .mode = last ? mode : create_mode::persistent,
             });
@@ -97,7 +97,16 @@ public:
             .path = path,
             .version = version,
         });
-        co_await m_mux.submit(proto::opcode::remove, body);
+        try {
+            co_await m_mux.submit(proto::opcode::remove, body);
+        }
+        catch (const std::system_error& e) {
+            // Idempotent: a missing node is already in the desired state.
+            // bad_version (node present but version mismatch) still propagates.
+            if (e.code() != errc::no_node) {
+                throw;
+            }
+        }
     }
 
     exec::task<node_info> get(std::string_view path, bool watch) {
@@ -252,8 +261,9 @@ exec::task<session_info> client::connect(const session_info& info) {
     return m_impl->connect(info);
 }
 
-exec::task<std::string> client::create(std::string_view path, create_mode mode, std::span<const acl> acls) {
-    return m_impl->create(path, mode, acls);
+exec::task<std::string> client::create(std::string_view path, create_mode mode,
+                                       std::span<const std::uint8_t> data, std::span<const acl> acls) {
+    return m_impl->create(path, mode, data, acls);
 }
 
 exec::task<void> client::remove(std::string_view path, version_t version) {

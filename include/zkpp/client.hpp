@@ -60,14 +60,15 @@ public:
     /// errc::session_expired.
     exec::task<session_info> connect(const session_info& info);
 
-    /// Creates a znode at `path` with `mode`, optionally with an explicit
-    /// ACL list. An empty `acls` span falls back to ZK's OPEN_ACL_UNSAFE
-    /// (world / anyone / all).
+    /// Creates a znode at `path` with `mode`, writing `data` as its initial
+    /// contents, optionally with an explicit ACL list. An empty `acls` span
+    /// falls back to ZK's OPEN_ACL_UNSAFE (world / anyone / all).
     ///
-    /// Recursive: every missing prefix of `path` is created as a persistent
-    /// node with the same `acls` (ZK forbids ephemeral parents). A
-    /// restrictive list that omits the CREATE perm for the calling session
-    /// fails at the first missing intermediate.
+    /// Recursive: every missing prefix of `path` is created as an empty
+    /// persistent node with the same `acls` (ZK forbids ephemeral parents);
+    /// `data` is written only to the final segment. A restrictive list that
+    /// omits the CREATE perm for the calling session fails at the first
+    /// missing intermediate.
     ///
     /// Idempotent: calling create on an existing leaf returns the original
     /// path without modifying its data or ACL (use set / set_acl for that).
@@ -76,13 +77,17 @@ public:
     /// side; the return value is the actual assigned path.
     ///
     /// @return The actual path of the created (or pre-existing) node.
-    exec::task<std::string> create(std::string_view path, create_mode mode, std::span<const acl> acls = {});
+    exec::task<std::string> create(std::string_view path, create_mode mode,
+                                   std::span<const std::uint8_t> data = {},
+                                   std::span<const acl> acls = {});
 
     /// Deletes the znode at `path`. CAS via `version`: when `version` is
     /// not any_version the server only deletes if its current version
     /// matches.
     ///
-    /// @throws std::system_error{errc::no_node} if the path does not exist.
+    /// Idempotent: deleting a path that does not exist succeeds silently --
+    /// the node is already in the desired (absent) state.
+    ///
     /// @throws std::system_error{errc::not_empty} if the node has children.
     /// @throws std::system_error{errc::bad_version} on CAS mismatch.
     exec::task<void> remove(std::string_view path, version_t version = any_version);

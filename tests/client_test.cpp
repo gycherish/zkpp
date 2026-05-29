@@ -137,6 +137,64 @@ TEST_CASE("client create on an existing path is idempotent", "[client][integrati
     stdexec::sync_wait(driver());
 }
 
+TEST_CASE("client delete of a missing node succeeds", "[client][integration]") {
+    auto env = zkpp::testing::getenv_string("ZKPP_TEST_SERVERS");
+    if (!env) {
+        SKIP("ZKPP_TEST_SERVERS not set; integration test skipped");
+    }
+
+    asio::io_context ctx;
+    zkpp::client c{ctx, make_config(*env)};
+    zkpp::testing::io_thread io{ctx};
+
+    auto driver = [&]() -> exec::task<void> {
+        co_await c.connect();
+
+        // Removing a node that does not exist is a no-op, not an error.
+        co_await c.remove("/zkpp-absent", -1);
+
+        // Create then remove twice; the second remove is also a no-op.
+        co_await c.create("/zkpp-idem-del", zkpp::create_mode::persistent);
+        co_await c.remove("/zkpp-idem-del", -1);
+        co_await c.remove("/zkpp-idem-del", -1);
+        REQUIRE_FALSE(co_await c.exists("/zkpp-idem-del", false));
+
+        co_await c.close();
+    };
+
+    stdexec::sync_wait(driver());
+}
+
+TEST_CASE("client create writes initial data to the leaf", "[client][integration]") {
+    auto env = zkpp::testing::getenv_string("ZKPP_TEST_SERVERS");
+    if (!env) {
+        SKIP("ZKPP_TEST_SERVERS not set; integration test skipped");
+    }
+
+    asio::io_context ctx;
+    zkpp::client c{ctx, make_config(*env)};
+    zkpp::testing::io_thread io{ctx};
+
+    auto driver = [&]() -> exec::task<void> {
+        co_await c.connect();
+
+        // Idempotent remove clears any leftover from a previous run.
+        co_await c.remove("/zkpp-data", -1);
+
+        std::vector<std::uint8_t> payload{0xde, 0xad, 0xbe, 0xef};
+        auto path = co_await c.create("/zkpp-data", zkpp::create_mode::persistent, payload);
+        REQUIRE(path == "/zkpp-data");
+
+        auto node = co_await c.get("/zkpp-data", false);
+        REQUIRE(node.data == payload);
+
+        co_await c.remove("/zkpp-data", -1);
+        co_await c.close();
+    };
+
+    stdexec::sync_wait(driver());
+}
+
 TEST_CASE("client sequential create returns a suffixed path", "[client][integration]") {
     auto env = zkpp::testing::getenv_string("ZKPP_TEST_SERVERS");
     if (!env) {
@@ -300,7 +358,7 @@ TEST_CASE("client create atomically applies an explicit acl list", "[client][int
             },
         };
         auto path = co_await c.create(
-            "/zkpp-test-acl-create", zkpp::create_mode::ephemeral, acls);
+            "/zkpp-test-acl-create", zkpp::create_mode::ephemeral, {}, acls);
         REQUIRE(path == "/zkpp-test-acl-create");
 
         // Verify the ACL the server stored matches what we asked for, with
