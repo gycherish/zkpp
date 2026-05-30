@@ -2,6 +2,7 @@
 #include <string>
 #include <system_error>
 #include <vector>
+#include <asio/error.hpp>
 #include <asio/io_context.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <exec/task.hpp>
@@ -59,27 +60,47 @@ TEST_CASE("conn::parse_servers rejects empty input", "[conn]") {
     }
 }
 
-TEST_CASE("conn::connect_any throws connection_loss when all servers fail", "[conn]") {
+TEST_CASE("connection_loss condition classifies transport errors", "[error]") {
+    using zkpp::error_condition;
+    // zkpp's own loss (internal wake-ups, ZK CONNECTIONLOSS).
+    REQUIRE(zkpp::make_error_code(zkpp::errc::connection_loss) == error_condition::connection_loss);
+    // asio transport errors (asio.system / asio.misc categories).
+    REQUIRE(std::error_code{asio::error::connection_refused} == error_condition::connection_loss);
+    REQUIRE(std::error_code{asio::error::eof} == error_condition::connection_loss);
+    REQUIRE(std::error_code{asio::error::broken_pipe} == error_condition::connection_loss);
+    // std/generic transport errors.
+    REQUIRE(std::make_error_code(std::errc::timed_out) == error_condition::connection_loss);
+    // Unrelated errors must not match.
+    REQUIRE_FALSE(zkpp::make_error_code(zkpp::errc::no_node) == error_condition::connection_loss);
+    REQUIRE_FALSE(std::error_code{asio::error::address_in_use} == error_condition::connection_loss);
+}
+
+TEST_CASE("conn::connect_any preserves the original error and matches connection_loss", "[conn]") {
     asio::io_context ctx;
     zkpp::conn c{ctx, std::chrono::seconds{5}, false};
 
     auto servers = zkpp::parse_servers("127.0.0.1:1,127.0.0.1:2");
 
-    bool got_connection_loss = false;
+    bool matches_condition = false;
+    std::error_code original{};
 
     auto task = [&]() -> exec::task<void> {
         try {
             co_await c.connect_any(servers);
         }
         catch (const std::system_error& e) {
-            got_connection_loss = (e.code() == zkpp::errc::connection_loss);
+            matches_condition = (e.code() == zkpp::error_condition::connection_loss);
+            original = e.code();
         }
     };
 
     zkpp::testing::io_thread io{ctx};
     stdexec::sync_wait(task());
 
-    REQUIRE(got_connection_loss);
+    // The concrete transport error is preserved (refused ports)...
+    REQUIRE(original == asio::error::connection_refused);
+    // ...and still classifies as connection_loss via the condition category.
+    REQUIRE(matches_condition);
 }
 
 TEST_CASE("conn::connect_any throws bad_arguments for empty server list", "[conn]") {

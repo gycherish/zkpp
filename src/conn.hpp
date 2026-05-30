@@ -32,9 +32,11 @@ public:
     conn(conn&&) = delete;
     conn& operator=(conn&&) = delete;
 
-    // Resolve and TCP-connect to one of `servers`, trying each in order. Throws
-    // std::system_error{errc::connection_loss} if every attempt fails. The current
-    // socket is closed before each attempt so retries start clean.
+    // Resolve and TCP-connect to one of `servers`, trying each in order. If
+    // every attempt fails, throws std::system_error carrying the last
+    // attempt's original error (e.g. connection_refused / timed_out), which
+    // matches error_condition::connection_loss. The current socket is closed before
+    // each attempt so retries start clean.
     exec::task<void> connect_any(std::span<const server_endpoint> servers);
 
     // Exchange ConnectRequest/Response. Pass an empty session_info (session_id == 0)

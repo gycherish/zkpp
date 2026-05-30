@@ -2,6 +2,7 @@
 
 #include <string>
 #include <system_error>
+#include <asio/error.hpp>
 
 namespace zkpp {
 namespace {
@@ -68,6 +69,41 @@ public:
         }
         return "unknown zkpp error";
     }
+
+    // Classifies error codes into zkpp conditions; this category doubles as the
+    // condition category (like std::generic_category). connection_loss is the
+    // only condition today: it matches zkpp's own loss plus the transport
+    // failures asio reports on its own categories (asio.system / asio.misc,
+    // which do NOT normalize to std::errc in this build) or the std category.
+    // This is what lets a caller match by cause via
+    // `code == error_condition::connection_loss` regardless of where the code came
+    // from -- including the original asio error that connect() preserves.
+    bool equivalent(const std::error_code& code, int cond) const noexcept override {
+        if (cond != static_cast<int>(errc::connection_loss)) {
+            return error_category::equivalent(code, cond);
+        }
+        if (code == errc::connection_loss || code == asio::error::eof) {
+            return true;
+        }
+        return code == asio::error::connection_refused
+            || code == asio::error::connection_reset
+            || code == asio::error::connection_aborted
+            || code == asio::error::broken_pipe
+            || code == asio::error::not_connected
+            || code == asio::error::timed_out
+            || code == asio::error::host_unreachable
+            || code == asio::error::network_unreachable
+            || code == asio::error::network_down
+            || code == std::errc::connection_refused
+            || code == std::errc::connection_reset
+            || code == std::errc::connection_aborted
+            || code == std::errc::broken_pipe
+            || code == std::errc::not_connected
+            || code == std::errc::timed_out
+            || code == std::errc::host_unreachable
+            || code == std::errc::network_unreachable
+            || code == std::errc::network_down;
+    }
 };
 
 } // namespace
@@ -79,6 +115,10 @@ const std::error_category& zkpp_category() noexcept {
 
 std::error_code make_error_code(errc e) noexcept {
     return {static_cast<int>(e), zkpp_category()};
+}
+
+std::error_condition make_error_condition(error_condition c) noexcept {
+    return {static_cast<int>(c), zkpp_category()};
 }
 
 } // namespace zkpp

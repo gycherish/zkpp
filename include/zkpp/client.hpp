@@ -48,8 +48,10 @@ public:
     /// the server-clamped negotiated session_timeout (not the proposed
     /// value); business calls can be issued once this resolves.
     ///
-    /// @throws std::system_error{errc::connection_loss} if every server
-    ///         attempt fails.
+    /// @throws std::system_error carrying the last transport error (e.g.
+    ///         connection_refused / timed_out) if every server attempt fails;
+    ///         it matches error_condition::connection_loss while keeping the
+    ///         concrete code.
     /// @throws std::system_error{errc::session_expired} if the server
     ///         rejects the handshake.
     exec::task<session_info> connect();

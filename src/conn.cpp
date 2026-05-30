@@ -135,8 +135,12 @@ exec::task<void> conn::connect_any(std::span<const server_endpoint> servers) {
             last_error = e.code();
         }
     }
-    throw std::system_error{make_error_code(errc::connection_loss),
-        last_error ? last_error.message() : "tried all servers"};
+    // Preserve the original transport error (e.g. connection_refused, timed
+    // out) so callers see the concrete reason; it still matches
+    // error_condition::connection_loss via zkpp_error_category's equivalent().
+    throw std::system_error{
+        last_error ? last_error : make_error_code(errc::connection_loss),
+        "all connection attempts failed"};
 }
 
 exec::task<session_info> conn::handshake(
@@ -198,7 +202,7 @@ exec::task<session_info> conn::reconnect_within(
             if (e.code() == errc::session_expired) {
                 throw;
             }
-            // Otherwise it's a transient connection_loss / refusal; back off.
+            // Otherwise it's a transient connection failure; back off and retry.
         }
 
         auto remaining = deadline - clock::now();
