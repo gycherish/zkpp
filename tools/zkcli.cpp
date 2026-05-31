@@ -1,4 +1,3 @@
-#include <unistd.h>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -26,6 +25,7 @@
 #include "zkpp/config.hpp"
 #include "zkpp/client.hpp"
 #include "zkpp/types.hpp"
+#include "line_reader.hpp"
 
 namespace {
 
@@ -409,16 +409,15 @@ exec::task<void> event_printer(zkpp::client& zk) {
 
 exec::task<void> run_interactive(asio::io_context& ctx, exec::async_scope& scope, cli_tree& cli, zkpp::client& zk) {
     scope.spawn(event_printer(zk));
-    asio::posix::stream_descriptor stdin_stream{ctx, ::dup(STDIN_FILENO)};
-    asio::streambuf buf;
+    line_reader reader{ctx};
     auto stop_token = co_await stdexec::get_stop_token();
     while (!stop_token.stop_requested()) {
         std::cout << prompt << std::flush;
-        co_await asio::async_read_until(stdin_stream, buf, '\n', exec::asio::use_sender);
-        std::istream is(&buf);
-        std::string line;
-        std::getline(is, line);
-        std::istringstream iss(line);
+        std::optional<std::string> line = co_await reader.read_line();
+        if (!line) {
+            break;  // stdin reached EOF or the read was cancelled on shutdown
+        }
+        std::istringstream iss(*line);
         std::vector<std::string> tokens;
         for (std::string t; iss >> t; ) tokens.push_back(std::move(t));
         if (tokens.empty()) continue;
