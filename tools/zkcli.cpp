@@ -449,18 +449,24 @@ exec::task<void> run_interactive(asio::io_context& ctx, exec::async_scope& scope
 exec::task<void> run(asio::io_context& ctx, exec::async_scope& scope, cli_tree& cli, zkpp::client& zk) {
     try {
         co_await zk.connect();
-        auto cmd = cli.check_cmd();
-        if (cmd) {
-            co_await cmd->run(zk, *cli.subs[cmd->name], std::cout);
-        }
-        else {
-            co_await run_interactive(ctx, scope, cli, zk);
-        }
+        co_await exec::at_coroutine_exit([&]()-> exec::task<void> { 
+            zk.close();
+            co_return;
+        });
+        auto body = [&]() -> exec::task<void> {
+            auto cmd = cli.check_cmd();
+            if (cmd) {
+                co_await cmd->run(zk, *cli.subs[cmd->name], std::cout);
+            }
+            else {
+                co_await run_interactive(ctx, scope, cli, zk);
+            }
+        };
+        co_await stdexec::when_all(zk.run(), body());
     }
     catch (const std::exception& e) {
         std::cerr << prog << ": " << e.what() << "\n";
     }
-    co_await zk.close();
 }
 
 } // namespace
@@ -479,29 +485,25 @@ int main(int argc, char** argv) {
         auto zk_cfg = cli.get_client_config();
         zkpp::client zk{ctx, zk_cfg};
 
-        auto stop = [&]() -> exec::task<void> {
+        auto stop = [&]() {
             signals.cancel();
             scope.request_stop();
-            co_await zk.close();
-        };        
+            zk.close();
+        };
         
         asio::post(ctx, [&] {
             scope.spawn(signals.async_wait(exec::asio::use_sender)
-            | stdexec::let_value([&](auto&& sig) -> exec::task<void> { 
+            | stdexec::then([&](auto&& sig) { 
                 std::cout << "signal " << sig << " received, stop()" << std::endl;
-                co_await stop(); 
+                stop();
             })
             | stdexec::upon_error([&](auto&&) noexcept { }));
         });
 
         asio::post(ctx, [&] {
             scope.spawn(run(ctx, scope, cli, zk)
-            | stdexec::let_value([&]() -> exec::task<void> {
-                co_await stop(); 
-            })
-            | stdexec::let_error([&](auto&&) noexcept -> exec::task<void> { 
-                co_await stop(); 
-            }));
+            | stdexec::then([&]() { stop(); })
+            | stdexec::upon_error([&](auto&&) noexcept { stop(); }));
         });
 
         ctx.run();
