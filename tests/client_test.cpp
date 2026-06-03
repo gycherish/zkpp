@@ -24,6 +24,26 @@ zkpp::client_config make_config(std::string servers) {
     return cfg;
 }
 
+// Connects, then runs c.run() alongside `body(session)` via when_all. When
+// body finishes (success or exception) c.close() is called so run() unwinds,
+// and any exception from body propagates up after the join.
+template <typename Body>
+exec::task<void> with_session(zkpp::client& c, Body body) {
+    auto session = co_await c.connect();
+    auto wrapped = [&]() -> exec::task<void> {
+        std::exception_ptr ex;
+        try {
+            co_await body(session);
+        }
+        catch (...) {
+            ex = std::current_exception();
+        }
+        c.close();
+        if (ex) std::rethrow_exception(ex);
+    };
+    co_await stdexec::when_all(c.run(), wrapped());
+}
+
 } // namespace
 
 TEST_CASE("client basic CRUD against local zk", "[client][integration]") {
@@ -37,30 +57,29 @@ TEST_CASE("client basic CRUD against local zk", "[client][integration]") {
     zkpp::testing::io_thread io{ctx};
 
     auto driver = [&]() -> exec::task<void> {
-        auto session = co_await c.connect();
-        REQUIRE(session.session_id != 0);
+        co_await with_session(c, [&](const zkpp::session_info& session) -> exec::task<void> {
+            REQUIRE(session.session_id != 0);
 
-        auto path = co_await c.create("/zkpp-test-crud", zkpp::create_mode::ephemeral);
-        REQUIRE(path == "/zkpp-test-crud");
+            auto path = co_await c.create("/zkpp-test-crud", zkpp::create_mode::ephemeral);
+            REQUIRE(path == "/zkpp-test-crud");
 
-        REQUIRE(co_await c.exists("/zkpp-test-crud", false));
+            REQUIRE(co_await c.exists("/zkpp-test-crud", false));
 
-        auto node = co_await c.get("/zkpp-test-crud", false);
-        REQUIRE(node.data.empty());
+            auto node = co_await c.get("/zkpp-test-crud", false);
+            REQUIRE(node.data.empty());
 
-        std::vector<std::uint8_t> payload{0x01, 0x02, 0x03};
-        co_await c.set("/zkpp-test-crud", payload, -1);
+            std::vector<std::uint8_t> payload{0x01, 0x02, 0x03};
+            co_await c.set("/zkpp-test-crud", payload, -1);
 
-        auto node2 = co_await c.get("/zkpp-test-crud", false);
-        REQUIRE(node2.data == payload);
+            auto node2 = co_await c.get("/zkpp-test-crud", false);
+            REQUIRE(node2.data == payload);
 
-        auto kids = co_await c.children("/", false);
-        REQUIRE(kids.contains("zkpp-test-crud"));
+            auto kids = co_await c.children("/", false);
+            REQUIRE(kids.contains("zkpp-test-crud"));
 
-        co_await c.remove("/zkpp-test-crud", -1);
-        REQUIRE_FALSE(co_await c.exists("/zkpp-test-crud", false));
-
-        co_await c.close();
+            co_await c.remove("/zkpp-test-crud", -1);
+            REQUIRE_FALSE(co_await c.exists("/zkpp-test-crud", false));
+        });
     };
 
     stdexec::sync_wait(driver());
@@ -77,28 +96,26 @@ TEST_CASE("client create is recursive and creates missing parents as persistent"
     zkpp::testing::io_thread io{ctx};
 
     auto driver = [&]() -> exec::task<void> {
-        co_await c.connect();
+        co_await with_session(c, [&](const zkpp::session_info&) -> exec::task<void> {
+            // Clean up any leftovers from a previous run.
+            for (auto p : {"/zkpp-recur/a/b", "/zkpp-recur/a", "/zkpp-recur"}) {
+                try { co_await c.remove(p, -1); }
+                catch (const std::system_error&) { /* ignore */ }
+            }
 
-        // Clean up any leftovers from a previous run.
-        for (auto p : {"/zkpp-recur/a/b", "/zkpp-recur/a", "/zkpp-recur"}) {
-            try { co_await c.remove(p, -1); }
-            catch (const std::system_error&) { /* ignore */ }
-        }
+            // Deepest path does not exist yet; intermediates must be auto-created.
+            auto leaf = co_await c.create("/zkpp-recur/a/b", zkpp::create_mode::persistent);
+            REQUIRE(leaf == "/zkpp-recur/a/b");
 
-        // Deepest path does not exist yet; intermediates must be auto-created.
-        auto leaf = co_await c.create("/zkpp-recur/a/b", zkpp::create_mode::persistent);
-        REQUIRE(leaf == "/zkpp-recur/a/b");
+            REQUIRE(co_await c.exists("/zkpp-recur", false));
+            REQUIRE(co_await c.exists("/zkpp-recur/a", false));
+            REQUIRE(co_await c.exists("/zkpp-recur/a/b", false));
 
-        REQUIRE(co_await c.exists("/zkpp-recur", false));
-        REQUIRE(co_await c.exists("/zkpp-recur/a", false));
-        REQUIRE(co_await c.exists("/zkpp-recur/a/b", false));
-
-        // Bottom-up cleanup so the test leaves zk clean.
-        co_await c.remove("/zkpp-recur/a/b", -1);
-        co_await c.remove("/zkpp-recur/a", -1);
-        co_await c.remove("/zkpp-recur", -1);
-
-        co_await c.close();
+            // Bottom-up cleanup so the test leaves zk clean.
+            co_await c.remove("/zkpp-recur/a/b", -1);
+            co_await c.remove("/zkpp-recur/a", -1);
+            co_await c.remove("/zkpp-recur", -1);
+        });
     };
 
     stdexec::sync_wait(driver());
@@ -115,23 +132,22 @@ TEST_CASE("client create on an existing path is idempotent", "[client][integrati
     zkpp::testing::io_thread io{ctx};
 
     auto driver = [&]() -> exec::task<void> {
-        co_await c.connect();
+        co_await with_session(c, [&](const zkpp::session_info&) -> exec::task<void> {
+            try { co_await c.remove("/zkpp-idem", -1); }
+            catch (const std::system_error&) { /* ignore */ }
 
-        try { co_await c.remove("/zkpp-idem", -1); }
-        catch (const std::system_error&) { /* ignore */ }
+            auto p1 = co_await c.create("/zkpp-idem", zkpp::create_mode::persistent);
+            REQUIRE(p1 == "/zkpp-idem");
 
-        auto p1 = co_await c.create("/zkpp-idem", zkpp::create_mode::persistent);
-        REQUIRE(p1 == "/zkpp-idem");
+            // Second create must not throw; the existing node is left untouched.
+            auto p2 = co_await c.create("/zkpp-idem", zkpp::create_mode::persistent);
+            REQUIRE(p2 == "/zkpp-idem");
 
-        // Second create must not throw; the existing node is left untouched.
-        auto p2 = co_await c.create("/zkpp-idem", zkpp::create_mode::persistent);
-        REQUIRE(p2 == "/zkpp-idem");
+            auto node = co_await c.get("/zkpp-idem", false);
+            REQUIRE(node.data.empty());
 
-        auto node = co_await c.get("/zkpp-idem", false);
-        REQUIRE(node.data.empty());
-
-        co_await c.remove("/zkpp-idem", -1);
-        co_await c.close();
+            co_await c.remove("/zkpp-idem", -1);
+        });
     };
 
     stdexec::sync_wait(driver());
@@ -148,18 +164,16 @@ TEST_CASE("client delete of a missing node succeeds", "[client][integration]") {
     zkpp::testing::io_thread io{ctx};
 
     auto driver = [&]() -> exec::task<void> {
-        co_await c.connect();
+        co_await with_session(c, [&](const zkpp::session_info&) -> exec::task<void> {
+            // Removing a node that does not exist is a no-op, not an error.
+            co_await c.remove("/zkpp-absent", -1);
 
-        // Removing a node that does not exist is a no-op, not an error.
-        co_await c.remove("/zkpp-absent", -1);
-
-        // Create then remove twice; the second remove is also a no-op.
-        co_await c.create("/zkpp-idem-del", zkpp::create_mode::persistent);
-        co_await c.remove("/zkpp-idem-del", -1);
-        co_await c.remove("/zkpp-idem-del", -1);
-        REQUIRE_FALSE(co_await c.exists("/zkpp-idem-del", false));
-
-        co_await c.close();
+            // Create then remove twice; the second remove is also a no-op.
+            co_await c.create("/zkpp-idem-del", zkpp::create_mode::persistent);
+            co_await c.remove("/zkpp-idem-del", -1);
+            co_await c.remove("/zkpp-idem-del", -1);
+            REQUIRE_FALSE(co_await c.exists("/zkpp-idem-del", false));
+        });
     };
 
     stdexec::sync_wait(driver());
@@ -176,20 +190,19 @@ TEST_CASE("client create writes initial data to the leaf", "[client][integration
     zkpp::testing::io_thread io{ctx};
 
     auto driver = [&]() -> exec::task<void> {
-        co_await c.connect();
+        co_await with_session(c, [&](const zkpp::session_info&) -> exec::task<void> {
+            // Idempotent remove clears any leftover from a previous run.
+            co_await c.remove("/zkpp-data", -1);
 
-        // Idempotent remove clears any leftover from a previous run.
-        co_await c.remove("/zkpp-data", -1);
+            std::vector<std::uint8_t> payload{0xde, 0xad, 0xbe, 0xef};
+            auto path = co_await c.create("/zkpp-data", zkpp::create_mode::persistent, payload);
+            REQUIRE(path == "/zkpp-data");
 
-        std::vector<std::uint8_t> payload{0xde, 0xad, 0xbe, 0xef};
-        auto path = co_await c.create("/zkpp-data", zkpp::create_mode::persistent, payload);
-        REQUIRE(path == "/zkpp-data");
+            auto node = co_await c.get("/zkpp-data", false);
+            REQUIRE(node.data == payload);
 
-        auto node = co_await c.get("/zkpp-data", false);
-        REQUIRE(node.data == payload);
-
-        co_await c.remove("/zkpp-data", -1);
-        co_await c.close();
+            co_await c.remove("/zkpp-data", -1);
+        });
     };
 
     stdexec::sync_wait(driver());
@@ -206,11 +219,11 @@ TEST_CASE("client sequential create returns a suffixed path", "[client][integrat
     zkpp::testing::io_thread io{ctx};
 
     auto driver = [&]() -> exec::task<void> {
-        co_await c.connect();
-        auto p = co_await c.create("/zkpp-seq-", zkpp::create_mode::ephemeral_sequential);
-        REQUIRE(p.size() > std::string_view{"/zkpp-seq-"}.size());
-        REQUIRE(p.starts_with("/zkpp-seq-"));
-        co_await c.close();
+        co_await with_session(c, [&](const zkpp::session_info&) -> exec::task<void> {
+            auto p = co_await c.create("/zkpp-seq-", zkpp::create_mode::ephemeral_sequential);
+            REQUIRE(p.size() > std::string_view{"/zkpp-seq-"}.size());
+            REQUIRE(p.starts_with("/zkpp-seq-"));
+        });
     };
 
     stdexec::sync_wait(driver());
@@ -233,18 +246,27 @@ TEST_CASE("client get with watch delivers node_data_changed when another session
         co_await watcher.connect();
         co_await mutator.connect();
 
-        // Mutator sets up the node; watcher watches it.
-        (void) co_await mutator.create("/zkpp-test-watch", zkpp::create_mode::ephemeral);
-        (void) co_await watcher.get("/zkpp-test-watch", true);
+        auto body = [&]() -> exec::task<void> {
+            std::exception_ptr ex;
+            try {
+                // Mutator sets up the node; watcher watches it.
+                (void) co_await mutator.create("/zkpp-test-watch", zkpp::create_mode::ephemeral);
+                (void) co_await watcher.get("/zkpp-test-watch", true);
 
-        // Mutator writes, expect the watcher to see a node_data_changed event.
-        std::vector<std::uint8_t> payload{0xAB};
-        co_await mutator.set("/zkpp-test-watch", payload, -1);
+                // Mutator writes, expect the watcher to see a node_data_changed event.
+                std::vector<std::uint8_t> payload{0xAB};
+                co_await mutator.set("/zkpp-test-watch", payload, -1);
 
-        ev = co_await watcher.next_event();
-
-        co_await watcher.close();
-        co_await mutator.close();
+                ev = co_await watcher.next_event();
+            }
+            catch (...) {
+                ex = std::current_exception();
+            }
+            watcher.close();
+            mutator.close();
+            if (ex) std::rethrow_exception(ex);
+        };
+        co_await stdexec::when_all(watcher.run(), mutator.run(), body());
     };
 
     stdexec::sync_wait(driver());
@@ -270,7 +292,7 @@ TEST_CASE("client close emits terminal closed event then makes next_event throw"
 
     auto driver = [&]() -> exec::task<void> {
         co_await c.connect();
-        co_await c.close();
+        c.close();   // synchronous shutdown; no run() ever started
 
         auto terminal = co_await c.next_event();
         got_closed_event =
@@ -316,19 +338,28 @@ TEST_CASE("client exists with watch fires node_created when path appears", "[cli
         co_await watcher.connect();
         co_await mutator.connect();
 
-        // Ensure the path does not exist; arm the exists watch on it.
-        try { co_await mutator.remove("/zkpp-test-exists", -1); }
-        catch (const std::system_error&) { /* ignore if absent */ }
+        auto body = [&]() -> exec::task<void> {
+            std::exception_ptr ex;
+            try {
+                // Ensure the path does not exist; arm the exists watch on it.
+                try { co_await mutator.remove("/zkpp-test-exists", -1); }
+                catch (const std::system_error&) { /* ignore if absent */ }
 
-        bool present = co_await watcher.exists("/zkpp-test-exists", true);
-        REQUIRE_FALSE(present);
+                bool present = co_await watcher.exists("/zkpp-test-exists", true);
+                REQUIRE_FALSE(present);
 
-        (void) co_await mutator.create("/zkpp-test-exists", zkpp::create_mode::ephemeral);
+                (void) co_await mutator.create("/zkpp-test-exists", zkpp::create_mode::ephemeral);
 
-        ev = co_await watcher.next_event();
-
-        co_await watcher.close();
-        co_await mutator.close();
+                ev = co_await watcher.next_event();
+            }
+            catch (...) {
+                ex = std::current_exception();
+            }
+            watcher.close();
+            mutator.close();
+            if (ex) std::rethrow_exception(ex);
+        };
+        co_await stdexec::when_all(watcher.run(), mutator.run(), body());
     };
 
     stdexec::sync_wait(driver());
@@ -348,28 +379,26 @@ TEST_CASE("client create atomically applies an explicit acl list", "[client][int
     zkpp::testing::io_thread io{ctx};
 
     auto driver = [&]() -> exec::task<void> {
-        co_await c.connect();
+        co_await with_session(c, [&](const zkpp::session_info&) -> exec::task<void> {
+            std::array<zkpp::acl, 1> acls{
+                zkpp::acl{
+                    .perms = zkpp::acl_perm::read | zkpp::acl_perm::write,
+                    .scheme = "world",
+                    .id = "anyone",
+                },
+            };
+            auto path = co_await c.create(
+                "/zkpp-test-acl-create", zkpp::create_mode::ephemeral, {}, acls);
+            REQUIRE(path == "/zkpp-test-acl-create");
 
-        std::array<zkpp::acl, 1> acls{
-            zkpp::acl{
-                .perms = zkpp::acl_perm::read | zkpp::acl_perm::write,
-                .scheme = "world",
-                .id = "anyone",
-            },
-        };
-        auto path = co_await c.create(
-            "/zkpp-test-acl-create", zkpp::create_mode::ephemeral, {}, acls);
-        REQUIRE(path == "/zkpp-test-acl-create");
-
-        // Verify the ACL the server stored matches what we asked for, with
-        // no transient OPEN_ACL_UNSAFE window in between.
-        auto fetched = co_await c.get_acl("/zkpp-test-acl-create");
-        REQUIRE(fetched.size() == 1);
-        REQUIRE(fetched[0].perms == (zkpp::acl_perm::read | zkpp::acl_perm::write));
-        REQUIRE(fetched[0].scheme == "world");
-        REQUIRE(fetched[0].id == "anyone");
-
-        co_await c.close();
+            // Verify the ACL the server stored matches what we asked for, with
+            // no transient OPEN_ACL_UNSAFE window in between.
+            auto fetched = co_await c.get_acl("/zkpp-test-acl-create");
+            REQUIRE(fetched.size() == 1);
+            REQUIRE(fetched[0].perms == (zkpp::acl_perm::read | zkpp::acl_perm::write));
+            REQUIRE(fetched[0].scheme == "world");
+            REQUIRE(fetched[0].id == "anyone");
+        });
     };
 
     stdexec::sync_wait(driver());
@@ -386,14 +415,14 @@ TEST_CASE("client add_digest_auth completes a digest handshake", "[client][integ
     zkpp::testing::io_thread io{ctx};
 
     auto driver = [&]() -> exec::task<void> {
-        co_await c.connect();
-        // ZK's digest provider accepts any well-formed user:password and
-        // hashes it into a session principal -- success means the wire
-        // round-trip works. The second call exercises the internal auth
-        // serialisation lock.
-        co_await c.add_digest_auth("alice", "secret");
-        co_await c.add_digest_auth("alice", "secret");
-        co_await c.close();
+        co_await with_session(c, [&](const zkpp::session_info&) -> exec::task<void> {
+            // ZK's digest provider accepts any well-formed user:password and
+            // hashes it into a session principal -- success means the wire
+            // round-trip works. The second call exercises the internal auth
+            // serialisation lock.
+            co_await c.add_digest_auth("alice", "secret");
+            co_await c.add_digest_auth("alice", "secret");
+        });
     };
 
     stdexec::sync_wait(driver());
@@ -410,32 +439,30 @@ TEST_CASE("client set_acl + get_acl round-trip narrows and reads back the acl", 
     zkpp::testing::io_thread io{ctx};
 
     auto driver = [&]() -> exec::task<void> {
-        co_await c.connect();
+        co_await with_session(c, [&](const zkpp::session_info&) -> exec::task<void> {
+            // create always lands as OPEN_ACL_UNSAFE; narrow it after the fact.
+            auto path = co_await c.create("/zkpp-test-acl", zkpp::create_mode::ephemeral);
+            REQUIRE(path == "/zkpp-test-acl");
 
-        // create always lands as OPEN_ACL_UNSAFE; narrow it after the fact.
-        auto path = co_await c.create("/zkpp-test-acl", zkpp::create_mode::ephemeral);
-        REQUIRE(path == "/zkpp-test-acl");
+            auto initial = co_await c.get_acl("/zkpp-test-acl");
+            REQUIRE(initial.size() == 1);
+            REQUIRE(initial[0].perms == zkpp::acl_perm::all);
+            REQUIRE(initial[0].scheme == "world");
+            REQUIRE(initial[0].id == "anyone");
 
-        auto initial = co_await c.get_acl("/zkpp-test-acl");
-        REQUIRE(initial.size() == 1);
-        REQUIRE(initial[0].perms == zkpp::acl_perm::all);
-        REQUIRE(initial[0].scheme == "world");
-        REQUIRE(initial[0].id == "anyone");
+            std::array<zkpp::acl, 1> narrow{
+                zkpp::acl{
+                    .perms = zkpp::acl_perm::read,
+                    .scheme = "world",
+                    .id = "anyone",
+                },
+            };
+            co_await c.set_acl("/zkpp-test-acl", narrow, -1);
 
-        std::array<zkpp::acl, 1> narrow{
-            zkpp::acl{
-                .perms = zkpp::acl_perm::read,
-                .scheme = "world",
-                .id = "anyone",
-            },
-        };
-        co_await c.set_acl("/zkpp-test-acl", narrow, -1);
-
-        auto after = co_await c.get_acl("/zkpp-test-acl");
-        REQUIRE(after.size() == 1);
-        REQUIRE(after[0].perms == zkpp::acl_perm::read);
-
-        co_await c.close();
+            auto after = co_await c.get_acl("/zkpp-test-acl");
+            REQUIRE(after.size() == 1);
+            REQUIRE(after[0].perms == zkpp::acl_perm::read);
+        });
     };
 
     stdexec::sync_wait(driver());

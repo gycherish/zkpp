@@ -19,9 +19,9 @@ namespace zkpp {
 /// multi-threaded execution is desired, drive the context from a single
 /// worker thread and dispatch calls onto it via asio::post / asio::dispatch.
 ///
-/// Lifetime: callers must co_await close() before destroying the client.
-/// The internal exec::async_scope owns the running muxer task; destroying
-/// the client while that task is alive will terminate.
+/// Lifetime: the client owns no background task on its own -- the muxer
+/// loops are driven by run(), which the caller awaits/spawns. Destroying
+/// the client is safe once run() has returned (close() makes it return).
 class client {
 public:
     /// Constructs a client bound to `ctx` using the connection parameters in
@@ -31,9 +31,6 @@ public:
     ///         malformed or empty.
     explicit client(asio::io_context& ctx, const client_config& cfg);
 
-    /// Destroys the client. The client must have been closed via close()
-    /// before destruction; otherwise the internal async_scope still owns
-    /// the running muxer task and terminates.
     ~client();
 
     client(const client&) = delete;
@@ -41,12 +38,13 @@ public:
     client(client&&) noexcept;
     client& operator=(client&&) noexcept;
 
-    /// Initiates a new ZK session. Connects to one of the servers in
-    /// client_config.servers (with conn_timeout per attempt), runs the
-    /// handshake proposing client_config.session_timeout, and starts the
-    /// background reader/heartbeat loops. The returned session_info carries
-    /// the server-clamped negotiated session_timeout (not the proposed
-    /// value); business calls can be issued once this resolves.
+    /// Initiates a new ZK session: connects to one of the servers in
+    /// client_config.servers (with conn_timeout per attempt) and runs the
+    /// handshake proposing client_config.session_timeout. After it returns
+    /// you must drive run() to pump the reader / heartbeat loops -- pending
+    /// business calls block on their responses, so nothing makes progress
+    /// until run() is being awaited. The returned session_info carries the
+    /// server-clamped negotiated session_timeout (not the proposed value).
     ///
     /// @throws std::system_error carrying the last transport error (e.g.
     ///         connection_refused / timed_out) if every server attempt fails;
@@ -148,16 +146,28 @@ public:
     ///         the credential at the protocol level.
     exec::task<void> add_digest_auth(std::string_view user, std::string_view password);
 
-    /// Initiates an orderly shutdown of the session. Wakes any pending
-    /// business calls with errc::connection_loss, pushes a terminal
-    /// event{state: closed} into the event queue, cancels the heartbeat,
-    /// and closes the socket. Resolves once the muxer's background loops
-    /// have unwound.
+    /// Drives the muxer's reader and heartbeat loops. Must be awaited (or
+    /// spawned) after connect() returns -- without it pending submit()s
+    /// never get their responses dispatched. The task returns when close()
+    /// is called (clean shutdown) or throws errc::session_expired if the
+    /// session is lost beyond recovery.
+    ///
+    /// Typical use:
+    ///     co_await c.connect();
+    ///     co_await stdexec::when_all(c.run(), business(c));
+    /// where business() ends by calling c.close() so run() unwinds and the
+    /// when_all completes.
+    exec::task<void> run();
+
+    /// Synchronously signals shutdown: cancels the muxer's pending IO, wakes
+    /// any in-flight business call with errc::connection_loss, and pushes a
+    /// terminal event{state: closed}. The run() task unwinds shortly after.
+    /// Idempotent.
     ///
     /// After close: subsequent business calls throw errc::closed;
     /// next_event() returns the terminal closed event once and then also
     /// throws errc::closed.
-    exec::task<void> close();
+    void close() noexcept;
 
     /// Returns the next event in the queue, suspending if it is empty.
     /// Events include session state transitions (connected after a

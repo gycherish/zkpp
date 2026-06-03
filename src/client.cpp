@@ -11,7 +11,6 @@
 #include <utility>
 #include <vector>
 #include <asio/io_context.hpp>
-#include <exec/async_scope.hpp>
 #include <exec/task.hpp>
 #include "zkpp/error.hpp"
 #include "zkpp/types.hpp"
@@ -25,8 +24,7 @@ namespace zkpp {
 class client::impl {
 public:
     impl(asio::io_context& ctx, const client_config& cfg)
-        : m_ctx{ctx},
-          m_cfg{cfg},
+        : m_cfg{cfg},
           m_servers{parse_servers(cfg.servers)},
           m_conn{ctx, cfg.conn_timeout, cfg.read_only},
           m_mux{m_conn, m_registry, m_event_queue}
@@ -213,9 +211,12 @@ public:
         co_await m_mux.submit_auth(body);
     }
 
-    exec::task<void> close() {
+    exec::task<void> run() {
+        return m_mux.run(m_servers, m_session);
+    }
+
+    void close() noexcept {
         m_mux.close();
-        co_await m_scope.on_empty();
     }
 
     exec::task<event> next_event() {
@@ -230,11 +231,9 @@ private:
             : seed.session_timeout;
         auto session = co_await m_conn.handshake(seed, proposed);
         m_session = session;
-        m_scope.spawn(m_mux.run(m_servers, session));
         co_return session;
     }
 
-    asio::io_context& m_ctx;
     client_config m_cfg;
     std::vector<server_endpoint> m_servers;
     conn m_conn;
@@ -242,7 +241,6 @@ private:
     event_queue m_event_queue;
     muxer m_mux;
     session_info m_session{};
-    exec::async_scope m_scope;
 };
 
 client::client(asio::io_context& ctx, const client_config& cfg)
@@ -298,8 +296,12 @@ exec::task<void> client::add_digest_auth(std::string_view user, std::string_view
     return m_impl->add_digest_auth(user, password);
 }
 
-exec::task<void> client::close() {
-    return m_impl->close();
+exec::task<void> client::run() {
+    return m_impl->run();
+}
+
+void client::close() noexcept {
+    m_impl->close();
 }
 
 exec::task<event> client::next_event() {
