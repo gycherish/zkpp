@@ -11,6 +11,7 @@
 #include <vector>
 #include <asio/steady_timer.hpp>
 #include <exec/task.hpp>
+#include "zkpp/error.hpp"
 #include "zkpp/types.hpp"
 #include "conn.hpp"
 #include "proto.hpp"
@@ -93,6 +94,11 @@ private:
     std::queue<std::coroutine_handle<>> m_auth_waiters;
 
     bool m_shutdown{false};
+    // Why run() became terminal. submit()/submit_auth() throw this once
+    // m_shutdown is set. Defaults to closed for the close() path; the
+    // session-expired branch in run() overrides it to session_expired so
+    // post-expiry business calls fail fast with the right reason.
+    errc m_terminal_reason{errc::closed};
     asio::steady_timer* m_heartbeat_timer{nullptr};
 
     auto acquire_write();

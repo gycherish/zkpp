@@ -134,7 +134,7 @@ exec::task<std::vector<std::uint8_t>> muxer::submit(
     std::span<const std::uint8_t> body)
 {
     if (m_shutdown) {
-        throw std::system_error{make_error_code(errc::closed)};
+        throw std::system_error{make_error_code(m_terminal_reason)};
     }
 
     auto xid = ++m_next_xid;
@@ -165,7 +165,7 @@ exec::task<std::vector<std::uint8_t>> muxer::submit(
 
 exec::task<void> muxer::submit_auth(std::span<const std::uint8_t> body) {
     if (m_shutdown) {
-        throw std::system_error{make_error_code(errc::closed)};
+        throw std::system_error{make_error_code(m_terminal_reason)};
     }
 
     co_await acquire_auth();
@@ -405,6 +405,11 @@ exec::task<void> muxer::run(
                 m_event_queue.close();
                 wake_all_pending(std::make_exception_ptr(std::system_error{
                     make_error_code(errc::session_expired)}));
+                // Mark the muxer terminal so any further submit() fails fast
+                // with session_expired instead of writing to a dead socket
+                // (or, worse, stalling on a reader_loop that no longer runs).
+                m_shutdown = true;
+                m_terminal_reason = errc::session_expired;
                 co_return;
             }
             throw;
