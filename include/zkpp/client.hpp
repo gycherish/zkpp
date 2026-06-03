@@ -46,6 +46,13 @@ public:
     /// until run() is being awaited. The returned session_info carries the
     /// server-clamped negotiated session_timeout (not the proposed value).
     ///
+    /// The same client instance can be reused: once a previous run() has
+    /// returned (via close() or a session_expired exit), calling connect()
+    /// again starts a fresh session on the same instance. The terminal
+    /// state from the previous lifecycle is cleared automatically. The
+    /// previous run() must have returned -- calling connect() while a
+    /// run() is still alive races on internal state and is undefined.
+    ///
     /// @throws std::system_error carrying the last transport error (e.g.
     ///         connection_refused / timed_out) if every server attempt fails;
     ///         it matches error_condition::connection_loss while keeping the

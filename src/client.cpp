@@ -225,6 +225,13 @@ public:
 
 private:
     exec::task<session_info> connect_impl(session_info seed) {
+        // Drop any terminal state from a previous lifecycle so the same
+        // client instance can be driven through another connect / run /
+        // close cycle. On the first connect this is a no-op.
+        m_mux.reset();
+        m_event_queue.reopen();
+        m_registry.clear_all();
+
         co_await m_conn.connect_any(m_servers);
         auto proposed = seed.session_id == 0
             ? m_cfg.session_timeout

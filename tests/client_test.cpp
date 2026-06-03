@@ -27,6 +27,14 @@ zkpp::client_config make_config(std::string servers) {
 // Connects, then runs c.run() alongside `body(session)` via when_all. When
 // body finishes (success or exception) c.close() is called so run() unwinds,
 // and any exception from body propagates up after the join.
+//
+// upon_stopped is required: c.close() cancels the muxer's pending socket
+// read, asio reports it as op_aborted, exec::asio::use_sender maps that to
+// set_stopped, and exec::task propagates stopped up through when_all. That
+// would otherwise unwind the caller's coroutine past the rest of its body
+// (so a test that does two with_session calls in a row would silently skip
+// the second one). Absorbing stopped back to set_value keeps the caller's
+// flow intact -- the close was intentional, after all.
 template <typename Body>
 exec::task<void> with_session(zkpp::client& c, Body body) {
     auto session = co_await c.connect();
@@ -41,7 +49,7 @@ exec::task<void> with_session(zkpp::client& c, Body body) {
         c.close();
         if (ex) std::rethrow_exception(ex);
     };
-    co_await stdexec::when_all(c.run(), wrapped());
+    co_await (stdexec::when_all(c.run(), wrapped()) | stdexec::upon_stopped([] {}));
 }
 
 } // namespace
@@ -462,6 +470,40 @@ TEST_CASE("client set_acl + get_acl round-trip narrows and reads back the acl", 
             auto after = co_await c.get_acl("/zkpp-test-acl");
             REQUIRE(after.size() == 1);
             REQUIRE(after[0].perms == zkpp::acl_perm::read);
+        });
+    };
+
+    stdexec::sync_wait(driver());
+}
+
+TEST_CASE("client can be reused across multiple connect/run/close cycles", "[client][integration]") {
+    auto env = zkpp::testing::getenv_string("ZKPP_TEST_SERVERS");
+    if (!env) {
+        SKIP("ZKPP_TEST_SERVERS not set; integration test skipped");
+    }
+
+    asio::io_context ctx;
+    zkpp::client c{ctx, make_config(*env)};
+    zkpp::testing::io_thread io{ctx};
+
+    auto driver = [&]() -> exec::task<void> {
+        // First cycle on this client instance: create a persistent node so
+        // we can observe state surviving across cycles.
+        co_await with_session(c, [&](const zkpp::session_info& s) -> exec::task<void> {
+            REQUIRE(s.session_id != 0);
+            co_await c.remove("/zkpp-reuse", -1);   // idempotent
+            auto path = co_await c.create("/zkpp-reuse", zkpp::create_mode::persistent);
+            REQUIRE(path == "/zkpp-reuse");
+        });
+
+        // Second cycle on the same instance: must succeed (terminal state
+        // from the first cycle was cleared) and must see the node from the
+        // previous session.
+        co_await with_session(c, [&](const zkpp::session_info& s) -> exec::task<void> {
+            REQUIRE(s.session_id != 0);
+            REQUIRE(co_await c.exists("/zkpp-reuse", false));
+            co_await c.remove("/zkpp-reuse", -1);
+            REQUIRE_FALSE(co_await c.exists("/zkpp-reuse", false));
         });
     };
 

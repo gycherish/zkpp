@@ -40,6 +40,10 @@ void registry::clear(std::string_view path) {
     }
 }
 
+void registry::clear_all() noexcept {
+    m_entries.clear();
+}
+
 registry::snapshot registry::take_snapshot() const {
     snapshot s;
     for (const auto& [path, e] : m_entries) {
@@ -77,6 +81,12 @@ void event_queue::close() {
         .type = event_type::none,
         .path = {},
     });
+}
+
+void event_queue::reopen() noexcept {
+    m_queue.clear();
+    m_closed = false;
+    m_dropped_count = 0;
 }
 
 auto event_queue::wait_for_data() {

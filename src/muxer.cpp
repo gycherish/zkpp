@@ -432,6 +432,22 @@ exec::task<void> muxer::run(
     }
 }
 
+void muxer::reset() noexcept {
+    m_shutdown = false;
+    m_terminal_reason = errc::closed;
+    m_pending.clear();
+    m_writing = false;
+    m_authing = false;
+    // The waiter queues should already be drained because every prior
+    // submit() that grabbed (or was waiting for) the write/auth lock has
+    // been woken via wake_all_pending and unwound. Swap with empty queues
+    // defensively so a stray waiter from a broken invariant doesn't carry
+    // over to the next session.
+    decltype(m_write_waiters){}.swap(m_write_waiters);
+    decltype(m_auth_waiters){}.swap(m_auth_waiters);
+    m_heartbeat_timer = nullptr;
+}
+
 void muxer::close() {
     if (m_shutdown) {
         return;

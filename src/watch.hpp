@@ -25,6 +25,10 @@ class registry {
 public:
     void add(std::string_view path, watch_kind kind);
     void clear(std::string_view path);
+    // Drops every registered watch. Used when a session ends and the
+    // server-side state goes with it; old entries would otherwise be replayed
+    // by set_watches against a brand-new session, which is wrong.
+    void clear_all() noexcept;
 
     struct snapshot {
         std::vector<std::string> data;
@@ -64,6 +68,12 @@ public:
     // The trailing closed event is still delivered to one pop; subsequent pops
     // throw std::system_error{errc::closed}.
     void close();
+
+    // Resets the queue to an accepting state: clears any leftover events
+    // (including a terminal closed event consumers may not have popped),
+    // resets the dropped counter, and re-opens push() / pop(). Used when the
+    // owning client reconnects so the same instance can be driven again.
+    void reopen() noexcept;
 
     // Returns the next event, suspending if the queue is empty. Throws
     // std::system_error{errc::closed} when the queue is empty after close().

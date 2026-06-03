@@ -70,6 +70,13 @@ public:
     // unwind promptly.
     void close();
 
+    // Drops the terminal state set by close() (or by a session-expired exit
+    // from run()) and clears the per-session lock and pending bookkeeping so
+    // a brand-new run() cycle can start on the same instance. Must only be
+    // called once the previous run() has returned -- otherwise there is no
+    // task to drive the reset bookkeeping and behaviour is undefined.
+    void reset() noexcept;
+
 private:
     struct pending {
         std::variant<std::monostate, std::vector<std::uint8_t>, std::exception_ptr> result;
