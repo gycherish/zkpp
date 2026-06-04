@@ -20,7 +20,9 @@
 #include <asio.hpp>
 #include <exec/async_scope.hpp>
 #include <exec/asio/use_sender.hpp>
+#include <exec/at_coroutine_exit.hpp>
 #include <exec/task.hpp>
+#include <exec/when_any.hpp>
 #include <stdexec/execution.hpp>
 #include "zkpp/config.hpp"
 #include "zkpp/client.hpp"
@@ -462,7 +464,7 @@ exec::task<void> run(asio::io_context& ctx, exec::async_scope& scope, cli_tree& 
                 co_await run_interactive(ctx, scope, cli, zk);
             }
         };
-        co_await stdexec::when_all(zk.run(), body());
+        co_await exec::when_any(zk.run(), body());
     }
     catch (const std::exception& e) {
         std::cerr << prog << ": " << e.what() << "\n";
