@@ -21,8 +21,8 @@ add_requires("asio v1.36.0", {configs = {["with-iouring"] = has_iouring}})
 
 add_rules("mode.debug", "mode.release")
 add_includedirs("include")
+add_cxxflags("-Wno-maybe-uninitialized")
 
 includes("src")
 includes("tests")
 includes("tools")
-
