@@ -3,6 +3,8 @@
 #include <chrono>
 #include <cstdint>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -135,6 +137,35 @@ zkpp::create_mode pick_create_mode(bool persistent, bool sequential) noexcept {
     return m::ephemeral;
 }
 
+// Resolve a command's payload from either the inline `data` positional or
+// the `--file` source. Both supplied at once is rejected as a typo. `cmd` is
+// the command's display name, used only in error messages.
+std::string read_data_arg(const argparse::ArgumentParser& p, std::string_view cmd) {
+    auto file_path = p.get<std::string>("--file");
+    const bool inline_given = p.is_used("data");
+    const bool file_given = !file_path.empty();
+    if (inline_given && file_given) {
+        throw std::runtime_error{
+            std::string{cmd} + ": <data> and --file are mutually exclusive"};
+    }
+    if (!file_given) {
+        return p.get<std::string>("data");
+    }
+    std::ifstream in{file_path, std::ios::binary};
+    if (!in) {
+        throw std::runtime_error{
+            std::string{cmd} + ": cannot open file: " + file_path};
+    }
+    auto sz = std::filesystem::file_size(file_path);
+    std::string contents;
+    contents.resize(sz);
+    if (sz > 0 && !in.read(contents.data(), static_cast<std::streamsize>(sz))) {
+        throw std::runtime_error{
+            std::string{cmd} + ": read failed: " + file_path};
+    }
+    return contents;
+}
+
 // One ZK operation, declared as data. `configure` wires the subcommand's
 // arguments; `run` reads them back and drives the client. The same table
 // backs one-shot argv parsing and per-line REPL parsing, so adding a command
@@ -169,11 +200,17 @@ command cmd_set() {
         "write data to an existing node",
         [](argparse::ArgumentParser& p) {
             p.add_argument("path").help("node path");
-            p.add_argument("data").help("data to write");
+            p.add_argument("data")
+                .nargs(argparse::nargs_pattern::optional)
+                .default_value(std::string{})
+                .help("inline data to write (omit when using --file)");
+            p.add_argument("-f", "--file")
+                .default_value(std::string{})
+                .help("read data from this file instead of the inline argument");
         },
         [](zkpp::client& c, const argparse::ArgumentParser& p,
            std::ostream& out) -> exec::task<void> {
-            auto data = p.get<std::string>("data");
+            auto data = read_data_arg(p, "set");
             co_await c.set(p.get<std::string>("path"), as_bytes(data), zkpp::any_version);
             out << "ok\n";
         },
@@ -189,17 +226,20 @@ command cmd_create() {
             p.add_argument("data")
                 .nargs(argparse::nargs_pattern::optional)
                 .default_value(std::string{})
-                .help("initial data, written after create");
+                .help("initial data, written after create (omit when using --file)");
+            p.add_argument("-f", "--file")
+                .default_value(std::string{})
+                .help("read initial data from this file instead of the inline argument");
             p.add_argument("-p", "--persistent").flag().help("create a persistent node");
             p.add_argument("-s", "--sequential").flag().help("create a sequential node");
         },
         [](zkpp::client& c, const argparse::ArgumentParser& p,
            std::ostream& out) -> exec::task<void> {
+            auto data = read_data_arg(p, "create");
             auto mode = pick_create_mode(p.get<bool>("--persistent"), p.get<bool>("--sequential"));
             auto created = co_await c.create(p.get<std::string>("path"), mode);
             // create itself carries no data; write it separately if provided.
             // This is not atomic with the create -- acceptable for a CLI.
-            auto data = p.get<std::string>("data");
             if (!data.empty()) {
                 co_await c.set(created, as_bytes(data), zkpp::any_version);
             }
@@ -451,7 +491,7 @@ exec::task<void> run_interactive(asio::io_context& ctx, exec::async_scope& scope
 exec::task<void> run(asio::io_context& ctx, exec::async_scope& scope, cli_tree& cli, zkpp::client& zk) {
     try {
         co_await zk.connect();
-        co_await exec::at_coroutine_exit([&]()-> exec::task<void> { 
+        co_await exec::at_coroutine_exit([&]()-> exec::task<void> {
             zk.close();
             co_return;
         });
