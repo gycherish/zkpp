@@ -360,7 +360,13 @@ exec::task<void> muxer::run(
 
         std::exception_ptr session_failure;
         try {
-            co_await stdexec::when_all(reader_loop(), heartbeat_loop(period));
+            // upon_stopped is required so that close() cancelling the socket
+            // (which makes reader_loop and heartbeat_loop both set_stopped via
+            // use_sender) does not propagate stopped through this co_await
+            // and unwind the entire run() task. We want to fall through to
+            // the m_shutdown check and co_return normally instead.
+            co_await (stdexec::when_all(reader_loop(), heartbeat_loop(period))
+                      | stdexec::upon_stopped([] {}));
         }
         catch (...) {
             session_failure = std::current_exception();
