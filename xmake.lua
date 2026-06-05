@@ -11,13 +11,20 @@ option("with-iouring")
     set_description("Enable io_uring support when doing async file io on linux, if false, use libaio")
 option_end()
 
+option("win32-winnt")
+    set_default("0x0600")
+    set_showmenu(true)
+    set_description("Set the _WIN32_WINNT version macro on windows, e.g. 0x0600 (Vista), 0x0601 (Win7), 0x0A00 (Win10)")
+option_end()
+
 add_repositories("repo https://gitee.com/gycherish/xrepo.git")
 add_requires("catch2", "spdlog", "stdexec", "argparse")
-local has_iouring = true
-if not get_config("with-iouring") then
-    has_iouring = false
-end
-add_requires("asio v1.36.0", {configs = {["with-iouring"] = has_iouring}})
+
+local asio_config = {
+    ["with-iouring"] = get_config("with-iouring"),
+    ["win32-winnt"] = get_config("win32-winnt")
+}
+add_requires("asio v1.36.0", {configs = asio_config})
 
 add_rules("mode.debug", "mode.release")
 add_includedirs("include")
