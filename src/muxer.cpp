@@ -372,6 +372,14 @@ exec::task<void> muxer::run(
             session_failure = std::current_exception();
         }
 
+        // heartbeat_loop points m_heartbeat_timer at a local timer and clears it on its own
+        // return paths, but a cancelled heartbeat_loop (reader_loop errored first, so the
+        // when_all stopped it) unwinds through the stopped channel without clearing it, leaving
+        // the pointer dangling at the destroyed local. Clear it here: once the when_all above has
+        // returned that timer is gone regardless of how, so a concurrent close() during the
+        // reconnect below must not dereference it.
+        m_heartbeat_timer = nullptr;
+
         // Whatever the cause, no pending request from the previous socket
         // can be answered now -- the server has no memory of them on the
         // new socket. Wake them all with connection_loss so callers can
