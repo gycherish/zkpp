@@ -24,7 +24,7 @@ local asio_config = {
     ["with-iouring"] = get_config("with-iouring"),
     ["win32-winnt"] = get_config("win32-winnt")
 }
-add_requires("asio v1.36.0", {configs = asio_config})
+add_requires("asio v1.38.2", {configs = asio_config})
 
 add_rules("mode.debug", "mode.release")
 add_includedirs("include")
