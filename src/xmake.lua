@@ -10,6 +10,3 @@ target("zkpp")
     if is_plat("windows", "mingw") then
         add_syslinks("ws2_32", "mswsock")
     end
-    if is_plat("mingw") then
-        add_ldflags("-static", {force = true})
-    end

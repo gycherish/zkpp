@@ -30,6 +30,13 @@ add_rules("mode.debug", "mode.release")
 add_includedirs("include")
 add_cxxflags("-Wno-maybe-uninitialized")
 
+-- Link the mingw C/C++ runtime statically, so the tools and tests run outside
+-- an msys2 shell instead of failing to start on a missing
+-- libstdc++/libgcc/libwinpthread.
+if is_plat("mingw") then
+    add_ldflags("-static", {force = true})
+end
+
 includes("src")
 includes("tests")
 includes("tools")
